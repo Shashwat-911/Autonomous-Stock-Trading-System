@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 import pandas as pd
 from analytics.decision_trace import record_tick, replay_tick
-from analytics.private_evidence import upload, EvidenceError
+from analytics.private_evidence import upload, upload_session_log, flush, EvidenceError
 from broker.alpaca import AlpacaPaperBroker
 from strategy.indicators import add_all_indicators
 from strategy.signals import SignalGenerator
@@ -50,3 +50,16 @@ class TraceTests(unittest.TestCase):
             with patch.dict('os.environ',{'GIT_TOKEN':'test'}), patch('analytics.private_evidence._request',side_effect=[{'private':True},EvidenceError('github_http_422'),{'sha':'wrong'}]):
                 with self.assertRaisesRegex(EvidenceError,'remote_content_conflict'): upload(path)
                 self.assertFalse(path.with_suffix('.gz.uploaded').exists())
+
+    def test_upload_session_log_verifies_private_and_allows_same_day_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/'session_2026_12_04.txt'; log.write_text('LIVE PAPER TRADING\n', encoding='utf-8')
+            with patch.dict('os.environ',{'GIT_TOKEN':'test'}), patch('analytics.private_evidence._request',side_effect=[{'private':True},EvidenceError('github_http_422'),{'sha':'old'},{}]) as req:
+                self.assertTrue(upload_session_log(log))
+                self.assertEqual(req.call_count, 4)
+            with patch.dict('os.environ',{'GIT_TOKEN':'test'}), patch('analytics.private_evidence._request',return_value={'private':False}):
+                with self.assertRaisesRegex(EvidenceError,'destination_not_private'): upload_session_log(log)
+
+    def test_flush_without_token_returns_immediately(self):
+        with patch.dict('os.environ',{'GIT_TOKEN':''}):
+            self.assertEqual(flush(timeout=1.0), 0)

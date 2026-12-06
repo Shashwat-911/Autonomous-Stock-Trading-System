@@ -43,7 +43,7 @@ except ImportError:
 os.chdir(PROJECT_ROOT)
 
 _clock_client = None
-_active_process = None
+_active_log_path = None
 _runtime_lock = threading.Lock()
 _runtime_state = {
     "execution_owner": "render",
@@ -62,6 +62,18 @@ def update_runtime_state(**values):
         _runtime_state.update(values)
 
 
+def _backup_session_log(log_path: str | None) -> None:
+    """Persist the live session log privately before ephemeral Render disk resets."""
+    if not log_path or not os.environ.get("GIT_TOKEN", "").strip():
+        return
+    try:
+        from analytics.private_evidence import upload_session_log
+        if upload_session_log(log_path):
+            print(f"[INFO] Backed up {log_path} to private evidence store.", flush=True)
+    except Exception as exc:
+        print(f"[WARN] Private log backup failed ({type(exc).__name__}).", flush=True)
+
+
 def handle_shutdown(signum, _frame):
     """Stop the child trader promptly when Render restarts or redeploys us."""
     global _active_process
@@ -75,6 +87,7 @@ def handle_shutdown(signum, _frame):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
+    _backup_session_log(_active_log_path)
     raise SystemExit(0)
 
 
@@ -580,6 +593,7 @@ while True:
             continue
 
         log_path = f"outputs/logs/session_{date_tag}.txt"
+        _active_log_path = log_path
         os.makedirs("outputs/logs", exist_ok=True)
 
         print(f"\n[{now_utc.strftime('%H:%M:%S UTC')}] Market OPEN — launching trading bot...", flush=True)
@@ -645,6 +659,7 @@ while True:
             process.wait()
             exit_code = process.returncode
             _active_process = None
+            _backup_session_log(log_path)
             update_runtime_state(
                 runner_state="session_exited",
                 last_session_finished_at=datetime.now(timezone.utc).isoformat(),

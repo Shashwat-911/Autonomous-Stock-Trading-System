@@ -51,3 +51,9 @@ def seconds_until_next_check(clock, now=None) -> int:
     if seconds <= 15 * 60:
         return max(15, min(60, int(seconds)))
     return 600
+
+
+if __name__ == "__main__":
+    import sys
+    if "--wake-output" in sys.argv:
+        print(f"should_wake={'true' if should_keep_service_awake() else 'false'}")

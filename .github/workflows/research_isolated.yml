@@ -2,6 +2,8 @@ name: Isolated daily evidence and weekly research
 on:
   schedule:
     - cron: '47 23 * * 1-5'
+    - cron: '30 3 * * 2-6'
+    - cron: '15 13 * * 2-6'
     - cron: '17 4 * * 6'
   workflow_dispatch:
     inputs:
@@ -44,6 +46,7 @@ jobs:
         working-directory: research-code
         run: python -m unittest discover -s tests -v
       - name: Collect full account evidence and evaluate frozen research inputs
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '47 23 * * 1-5' || github.event.schedule == '17 4 * * 6'
         working-directory: research-code
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY || secrets.APCA_API_KEY_ID }}
@@ -54,13 +57,14 @@ jobs:
           if [ "$WEEKLY" = "true" ]; then extra+=(--weekly); fi
           python -m research.cloud --output outputs/research_cloud/current --private-store ../evidence-store/research-inputs "${extra[@]}"
       - name: Replay recorded main decisions without broker execution
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '47 23 * * 1-5' || github.event.schedule == '17 4 * * 6'
         run: python live-code/scripts/replay_evidence.py --bundles evidence-store/bundles --output research-code/outputs/research_cloud/current/replay.json
       - name: Advance only the separately registered ETF shadow
         working-directory: research-code
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY || secrets.APCA_API_KEY_ID }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY || secrets.APCA_API_SECRET_KEY }}
-        run: python -m research.shadow --protocol research/experiments/etf-2026-11-30.json --output outputs/research_shadow/etf-2026-11-30
+        run: python -m research.shadow --protocol research/experiments/etf-2026-12-07.json --output outputs/research_shadow/etf-2026-12-07 --halt-on-gap
       - name: Preserve private research inputs even when evaluation fails
         if: always()
         working-directory: evidence-store
@@ -93,8 +97,8 @@ jobs:
             git pull --rebase origin research-and-ml-preserved
             git push origin HEAD:research-and-ml-preserved
           fi
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event.schedule == '47 23 * * 1-5' || github.event.schedule == '17 4 * * 6')
         with:
           name: sanitized-research-${{ github.run_id }}
           path: research-code/outputs/research_cloud/current/*.json

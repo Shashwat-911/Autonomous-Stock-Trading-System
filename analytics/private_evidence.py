@@ -56,30 +56,76 @@ def check_configuration():
         raise EvidenceError('missing_GIT_TOKEN')
 
 
-def upload(path):
+def _verify_private_repo(headers, endpoint):
+    repository=_request(urllib.request.Request(endpoint,headers=headers))
+    if repository.get('private') is not True:
+        raise EvidenceError('destination_not_private')
+
+
+def _upload_bytes(content_loader, remote_relpath, message, allow_update=False):
     check_configuration()
     token=os.environ['GIT_TOKEN'].strip()
     headers={'Authorization':'Bearer '+token,'User-Agent':'private-replay','Accept':'application/vnd.github+json'}
     endpoint='https://api.github.com/repos/'+REPOSITORY
-    repository=_request(urllib.request.Request(endpoint,headers=headers))
-    if repository.get('private') is not True:
-        raise EvidenceError('destination_not_private')
-    content=path.read_bytes()
-    data=json.dumps({'message':'archive replay '+path.stem,
-                    'content':base64.b64encode(content).decode()}).encode()
-    request=urllib.request.Request(endpoint+'/contents/bundles/'+path.name[:8]+'/'+path.name,data=data,headers=headers,method='PUT')
+    _verify_private_repo(headers, endpoint)
+    content=content_loader() if callable(content_loader) else content_loader
+    payload={'message':message,'content':base64.b64encode(content).decode()}
+    url=endpoint+'/contents/'+remote_relpath.lstrip('/')
     try:
-        _request(request)
+        _request(urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method='PUT'))
     except EvidenceError as exc:
         if str(exc) not in ('github_http_409', 'github_http_422'):
             raise
-        # A response may have been lost after GitHub committed the first PUT.
-        # Accept only identical Git blob content; never overwrite a collision.
-        existing = _request(urllib.request.Request(request.full_url, headers=headers))
+        existing = _request(urllib.request.Request(url, headers=headers))
         digest = hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
-        if existing.get('sha') != digest:
-            raise EvidenceError('remote_content_conflict') from None
+        if existing.get('sha') == digest:
+            return
+        if allow_update and existing.get('sha'):
+            payload['sha'] = existing['sha']
+            _request(urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method='PUT'))
+            return
+        raise EvidenceError('remote_content_conflict') from None
+
+
+def upload(path):
+    _upload_bytes(path.read_bytes, 'bundles/'+path.name[:8]+'/'+path.name, 'archive replay '+path.stem, allow_update=False)
     path.with_suffix(path.suffix+'.uploaded').touch()
+
+
+def upload_session_log(path):
+    """Upload a session log to the verified private evidence repository."""
+    log_path=Path(path)
+    if not log_path.is_file() or log_path.stat().st_size == 0:
+        return False
+    _upload_bytes(log_path.read_bytes, 'logs/'+log_path.name, 'archive session log '+log_path.stem, allow_update=True)
+    return True
+
+
+def fetch_private_text(remote_relpath):
+    """Read a text artifact from the verified private evidence repository, if present."""
+    check_configuration()
+    token=os.environ['GIT_TOKEN'].strip()
+    headers={'Authorization':'Bearer '+token,'User-Agent':'private-replay','Accept':'application/vnd.github+json'}
+    endpoint='https://api.github.com/repos/'+REPOSITORY
+    _verify_private_repo(headers, endpoint)
+    data=_request(urllib.request.Request(endpoint+'/contents/'+remote_relpath.lstrip('/'),headers=headers))
+    encoded=data.get('content','')
+    if not encoded:
+        raise EvidenceError('empty_remote_content')
+    return base64.b64decode(encoded).decode('utf-8', errors='replace')
+
+
+def flush(timeout=20.0):
+    """Wait briefly for queued private evidence uploads before process exit."""
+    if not os.environ.get('GIT_TOKEN', '').strip() or not _started:
+        return 0
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        pending = health()['pending_count']
+        if pending == 0:
+            return 0
+        time.sleep(0.25)
+    return health()['pending_count']
 
 
 def worker():

@@ -785,6 +785,14 @@ def run_live():
         except Exception as e:
             print(f"  Performance metrics error: {e}")
 
+        try:
+            from analytics.private_evidence import flush
+            remaining = flush(timeout=20.0)
+            if remaining:
+                logger.warning("Private replay flush left %d pending bundle(s) on local disk.", remaining)
+        except Exception as exc:
+            logger.warning("Private replay flush skipped (%s).", type(exc).__name__)
+
         print("=" * 60)
 
 

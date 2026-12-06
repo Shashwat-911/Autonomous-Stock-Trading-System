@@ -1,8 +1,10 @@
 import io
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -11,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.check_trading_day import is_trading_day
-from scripts.fetch_render_session_log import SessionLogParser
+from scripts.fetch_render_session_log import SessionLogParser, archive_session_log
 from scripts.report_schedule import resolve_report_window
 from scripts.runtime_paths import ensure_project_root_on_path
 
@@ -67,6 +69,45 @@ class OperationalHelperTests(unittest.TestCase):
         self.assertFalse(resolve_report_window(summer_other_slot, "schedule", "30 22 * * 1-5")[1])
         self.assertFalse(resolve_report_window(winter_other_slot, "schedule", "30 21 * * 1-5")[1])
         self.assertTrue(resolve_report_window(winter_slot, "schedule", "30 22 * * 1-5")[1])
+
+    def test_delayed_report_cron_recovers_previous_ny_session(self):
+        delayed_est_morning = datetime(2026, 12, 3, 10, 45, tzinfo=timezone.utc)
+        self.assertEqual(
+            resolve_report_window(delayed_est_morning, "schedule", "30 22 * * 1-5"),
+            ("2026-12-02", True),
+        )
+        self.assertFalse(
+            resolve_report_window(delayed_est_morning, "schedule", "30 21 * * 1-5")[1]
+        )
+
+    def test_archive_session_log_falls_back_to_private_store_and_allows_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("scripts.fetch_render_session_log.ROOT", root), \
+                 patch("scripts.fetch_render_session_log.fetch_session_log", side_effect=RuntimeError("render asleep")), \
+                 patch.dict(os.environ, {"GIT_TOKEN": "test-token"}):
+                recovered = archive_session_log(
+                    "2026-12-04",
+                    allow_missing=True,
+                    private_fetcher=lambda _path: "LIVE PAPER TRADING\nALL HOLD",
+                )
+                self.assertEqual(recovered, root / "outputs" / "logs" / "session_2026_12_04.txt")
+                self.assertIn("LIVE PAPER TRADING", recovered.read_text(encoding="utf-8"))
+
+            with patch("scripts.fetch_render_session_log.ROOT", root), \
+                 patch("scripts.fetch_render_session_log.fetch_session_log", side_effect=RuntimeError("render asleep")), \
+                 patch.dict(os.environ, {"GIT_TOKEN": ""}):
+                self.assertIsNone(archive_session_log("2026-12-05", allow_missing=True))
+                with self.assertRaises(RuntimeError):
+                    archive_session_log("2026-12-05", allow_missing=False)
+
+    def test_market_schedule_wake_output_cli(self):
+        import subprocess
+        out = subprocess.check_output(
+            [sys.executable, str(ROOT / "scripts" / "market_schedule.py"), "--wake-output"],
+            text=True,
+        ).strip()
+        self.assertIn(out, ("should_wake=true", "should_wake=false"))
 
 
 if __name__ == "__main__":
