@@ -14,5 +14,7 @@
     },
     "eligible_for_review": false,
     "automatic_deployment": false
-  }
+  },
+  "status": "HALTED_MISSED_SESSION",
+  "reason": "Missed 2026-12-02 session due to delayed schedule; preserved without backfill."
 }

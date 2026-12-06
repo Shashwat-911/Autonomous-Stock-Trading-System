@@ -4,7 +4,7 @@ from datetime import datetime,timezone
 from unittest.mock import patch
 from pathlib import Path
 from research.gates import evaluate
-from research.shadow import advance
+from research.shadow import MissedShadowSessionError, advance
 
 class EvaluationTests(unittest.TestCase):
     def test_missing_evidence_never_passes(self):
@@ -39,3 +39,28 @@ class EvaluationTests(unittest.TestCase):
             self.assertTrue(all(not r['fills'] for r in result['results'].values()))
             advance(folder,now)
             self.assertEqual(ticker.return_value.history.call_count,5)
+
+    def test_halt_on_gap_records_status_once_then_skips_cleanly(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder, patch('research.shadow.PaperReader') as reader:
+            reader.return_value.get.return_value=[{'date':'2026-12-08','close':'16:00'}]
+            with self.assertRaises(MissedShadowSessionError):
+                advance(folder, datetime(2026,12,9,tzinfo=timezone.utc),
+                        protocol_path='research/experiments/etf-2026-12-07.json', halt_on_gap=True)
+            status = json.loads((Path(folder)/'status.json').read_text())
+            self.assertEqual(status['status'], 'HALTED_MISSED_SESSION')
+            reader.reset_mock()
+            self.assertFalse(
+                advance(folder, datetime(2026,12,10,tzinfo=timezone.utc),
+                        protocol_path='research/experiments/etf-2026-12-07.json', halt_on_gap=True)
+            )
+            reader.assert_not_called()
+
+    def test_registered_december_7_experiment_waits_before_start(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder, patch('research.shadow.PaperReader') as reader:
+            reader.return_value.get.return_value=[{'date':'2026-12-04','close':'16:00'}]
+            advance(folder, datetime(2026,12,5,tzinfo=timezone.utc),
+                    protocol_path='research/experiments/etf-2026-12-07.json', halt_on_gap=True)
+            status = json.loads((Path(folder)/'status.json').read_text())
+            self.assertEqual(status, {'status':'WAITING_FOR_START','start':'2026-12-07'})
