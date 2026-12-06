@@ -20,6 +20,7 @@ const NEW_YORK_FORMATTER = new Intl.DateTimeFormat("en-US", {
 });
 
 const WEEKDAYS = new Set(["Mon", "Tue", "Wed", "Thu", "Fri"]);
+const SATURDAY_CRONS = new Set(["0 14 * * SAT", "0 14 * * 7", "0 14 * * 6"]);
 
 export function getNewYorkParts(date) {
   const parts = {};
@@ -44,7 +45,7 @@ export function planCronActions(cronExpr, scheduledTimeMs) {
   const ny = getNewYorkParts(new Date(scheduledTimeMs));
   const actions = [];
 
-  if (cronExpr === "0 14 * * 6") {
+  if (SATURDAY_CRONS.has(cronExpr)) {
     if (ny.isSaturday) {
       actions.push({
         type: "dispatch_github",

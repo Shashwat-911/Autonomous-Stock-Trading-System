@@ -6,8 +6,8 @@
   "compatibility_flags": ["nodejs_compat"],
   "triggers": {
     "crons": [
-      "*/10 11-23 * * 1-5",
-      "0 14 * * 6"
+      "*/10 11-23 * * MON-FRI",
+      "0 14 * * SAT"
     ]
   },
   "vars": {

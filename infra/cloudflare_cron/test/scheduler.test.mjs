@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { getNewYorkParts, planCronActions } from "../src/index.mjs";
 
-const WEEKDAY_CRON = "*/10 11-23 * * 1-5";
-const SATURDAY_CRON = "0 14 * * 6";
+const WEEKDAY_CRON = "*/10 11-23 * * MON-FRI";
+const SATURDAY_CRON = "0 14 * * SAT";
 
 test("getNewYorkParts uses 00..23 hours across EST and midnight", () => {
   // 2026-12-07T05:00:00Z is 2026-12-07 00:00 EST (Mon)
