@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "autotrader-scheduler",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-06",
+  "compatibility_flags": ["nodejs_compat"],
+  "triggers": {
+    "crons": [
+      "*/10 11-23 * * 1-5",
+      "0 14 * * 6"
+    ]
+  },
+  "vars": {
+    "RENDER_URL": "https://autonomous-stock-trader.onrender.com",
+    "GITHUB_OWNER": "Shashwat-911",
+    "GITHUB_REPO": "Autonomous-Stock-Trading-System"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  }
+  // Secret required only for GitHub workflow_dispatch triggers (not needed for Render keepalive):
+  //   GITHUB_DISPATCH_TOKEN  (set via Cloudflare Dashboard -> Worker Settings -> Variables & Secrets)
+}
