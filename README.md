@@ -6,13 +6,13 @@
 Mixed-version account history; **not a validated baseline for the current strategy**.
 The earlier unverified session table is archived in docs/LEGACY_SESSION_TABLE.md.
 
-Period: 2026-08-09 through 2026-11-27 (New York dates).
-Source retrieved: 2026-11-28T04:07:08.913296+00:00. Report generated: 2026-11-28T04:07:23.756955+00:00.
+Period: 2026-08-09 through 2026-12-07 (New York dates).
+Source retrieved: 2026-12-07T22:30:50.451628+00:00. Report generated: 2026-12-07T22:30:58.640067+00:00.
 
 Completed flat-to-flat episodes: **507**; gross win rate: **41.22%**.
 Gross expectancy: **$-2.99**. Fees are unallocated account-level costs, excluded from trade metrics.
 
-Latest account snapshot: **$98,455.71** at 2026-11-28T04:07:08.913296+00:00 (separate from daily history).
+Latest account snapshot: **$98,455.71** at 2026-12-07T22:30:50.451628+00:00 (separate from daily history).
 
 [Measurement definitions and limitations](docs/MEASUREMENT_V2.md)
 <!-- MEASUREMENT_V2_END -->
@@ -67,7 +67,7 @@ The runner uses the broker's live market clock for daylight-saving changes, holi
 
 > **Paper Trading on Alpaca** | Started: Aug 11, 2026 | Initial Capital: $100,000.00 | Universe: NVDA, TSLA, META, MSFT, AAPL (5-Stock High-Momentum Universe)
 
-![Daily P&L Chart](outputs/measurement_v2/generations/20261128T040708150901Z/daily_pnl_chart.png)
+![Daily P&L Chart](outputs/measurement_v2/generations/20261207T223050107217Z/daily_pnl_chart.png)
 
 *Chart auto-generated from live Alpaca Portfolio History API and verified session telemetry via [`scripts/generate_pnl_chart.py`](scripts/generate_pnl_chart.py).*
 
@@ -158,6 +158,12 @@ Validated account measurements (mixed strategy versions). Realized P&L excludes 
 | 76 | 2026-11-24 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | [Log](outputs/logs/session_2026_11_24.txt) |
 | 77 | 2026-11-25 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | [Log](outputs/logs/session_2026_11_25.txt) |
 | 78 | 2026-11-27 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | [Log](outputs/logs/session_2026_11_27.txt) |
+| 79 | 2026-11-30 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | Not archived |
+| 80 | 2026-12-01 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | Not archived |
+| 81 | 2026-12-02 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | Not archived |
+| 82 | 2026-12-03 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | Not archived |
+| 83 | 2026-12-04 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | Not archived |
+| 84 | 2026-12-07 | $98,455.71 | $0.00 | $-1,515.49 | $0.00 | [Log](outputs/logs/session_2026_12_07.txt) |
 
 [Archived legacy table — unverified](docs/LEGACY_SESSION_TABLE.md). Missing equity is never estimated from the current account snapshot.
 
