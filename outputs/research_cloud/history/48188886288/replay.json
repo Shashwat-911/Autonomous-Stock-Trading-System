@@ -1,0 +1,9 @@
+{
+  "outcomes": {
+    "LEGACY_SIGNAL_ONLY": 1,
+    "MATCH": 1000
+  },
+  "total": 1001,
+  "scope": "recorded_decision_parity_only",
+  "promotion_eligible": false
+}
