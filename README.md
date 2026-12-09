@@ -6,13 +6,13 @@
 Mixed-version account history; **not a validated baseline for the current strategy**.
 The earlier unverified session table is archived in docs/LEGACY_SESSION_TABLE.md.
 
-Period: 2026-08-09 through 2026-12-08 (New York dates).
-Source retrieved: 2026-12-08T22:30:48.683509+00:00. Report generated: 2026-12-08T22:30:51.695489+00:00.
+Period: 2026-08-09 through 2026-12-09 (New York dates).
+Source retrieved: 2026-12-09T07:02:11.892607+00:00. Report generated: 2026-12-09T07:02:14.748709+00:00.
 
 Completed flat-to-flat episodes: **507**; gross win rate: **41.22%**.
 Gross expectancy: **$-2.99**. Fees are unallocated account-level costs, excluded from trade metrics.
 
-Latest account snapshot: **$98,455.71** at 2026-12-08T22:30:48.683509+00:00 (separate from daily history).
+Latest account snapshot: **$98,455.71** at 2026-12-09T07:02:11.892607+00:00 (separate from daily history).
 
 [Measurement definitions and limitations](docs/MEASUREMENT_V2.md)
 <!-- MEASUREMENT_V2_END -->
@@ -67,7 +67,7 @@ The runner uses the broker's live market clock for daylight-saving changes, holi
 
 > **Paper Trading on Alpaca** | Started: Aug 11, 2026 | Initial Capital: $100,000.00 | Universe: NVDA, TSLA, META, MSFT, AAPL (5-Stock High-Momentum Universe)
 
-![Daily P&L Chart](outputs/measurement_v2/generations/20261208T223048617224Z/daily_pnl_chart.png)
+![Daily P&L Chart](outputs/measurement_v2/generations/20261209T070211603527Z/daily_pnl_chart.png)
 
 *Chart auto-generated from live Alpaca Portfolio History API and verified session telemetry via [`scripts/generate_pnl_chart.py`](scripts/generate_pnl_chart.py).*
 
