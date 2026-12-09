@@ -52,7 +52,8 @@ class MetaLabelPredictor:
         Returns: (should_trade: bool, probability: float)
         """
         if self.model is None:
-            return True, 1.0  # No model: pass all signals
+            logger.warning("Meta model unavailable — failing closed.")
+            return False, 0.0
         
         try:
             # Import here to avoid circular imports
@@ -71,23 +72,20 @@ class MetaLabelPredictor:
             missing = [f for f in self.features 
                       if f not in last_row.columns]
             
-            if missing:
+            if missing or not available:
                 logger.warning(
-                    "Missing features: %s. "
-                    "Using available features only.", missing
+                    "Missing meta-model features %s — failing closed.", missing
                 )
-            
-            if not available:
-                return True, 1.0
+                return False, 0.0
             
             X = last_row[available].values
             
             # Handle NaN values
             if np.isnan(X).any():
                 logger.warning(
-                    "NaN in features — passing signal unfiltered"
+                    "NaN in meta-model features — failing closed."
                 )
-                return True, 1.0
+                return False, 0.0
             
             prob = self.model.predict_proba(X)[0][1]
             should = prob >= self.threshold
@@ -103,7 +101,6 @@ class MetaLabelPredictor:
             
         except Exception as e:
             logger.error(
-                "MetaLabel prediction failed: %s — "
-                "passing signal unfiltered", e
+                "MetaLabel prediction failed (%s) — failing closed.", type(e).__name__
             )
-            return True, 1.0
+            return False, 0.0

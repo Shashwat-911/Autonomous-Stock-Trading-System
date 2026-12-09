@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 REPOSITORY='Shashwat-911/Autonomous-Stock-Trading-Evidence'
 ROOT=Path('outputs/reporting_private/replay')
 _tasks=queue.Queue()
+_deferred=[]
 _started=False
 _lock=threading.Lock()
 
@@ -60,6 +61,7 @@ def _verify_private_repo(headers, endpoint):
     repository=_request(urllib.request.Request(endpoint,headers=headers))
     if repository.get('private') is not True:
         raise EvidenceError('destination_not_private')
+    return repository
 
 
 def _upload_bytes(content_loader, remote_relpath, message, allow_update=False):
@@ -115,9 +117,109 @@ def fetch_private_text(remote_relpath):
     return base64.b64decode(encoded).decode('utf-8', errors='replace')
 
 
+def upload_batch(paths):
+    """Commit multiple replay bundles in one Git tree/commit via Git Data API."""
+    seen = set()
+    pending = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        key = str(path)
+        if key in seen or path.with_suffix(path.suffix + '.uploaded').exists():
+            continue
+        seen.add(key)
+        pending.append(path)
+    if not pending:
+        return 0
+    check_configuration()
+    token = os.environ['GIT_TOKEN'].strip()
+    headers = {
+        'Authorization': 'Bearer ' + token,
+        'User-Agent': 'private-replay',
+        'Accept': 'application/vnd.github+json',
+    }
+    endpoint = 'https://api.github.com/repos/' + REPOSITORY
+    repo = _verify_private_repo(headers, endpoint)
+    if len(pending) == 1:
+        upload(pending[0])
+        return 1
+    items = [(p, p.read_bytes()) for p in pending if p.is_file()]
+    if not items:
+        return 0
+    if len(items) == 1:
+        upload(items[0][0])
+        return 1
+    branch = repo.get('default_branch') or 'main'
+    blob_entries = []
+    for path, content in items:
+        blob = _request(urllib.request.Request(
+            f'{endpoint}/git/blobs',
+            data=json.dumps({'content': base64.b64encode(content).decode(), 'encoding': 'base64'}).encode(),
+            headers=headers,
+            method='POST',
+        ))
+        blob_entries.append({
+            'path': f'bundles/{path.name[:8]}/{path.name}',
+            'mode': '100644',
+            'type': 'blob',
+            'sha': blob['sha'],
+        })
+    for attempt in range(2):
+        ref = _request(urllib.request.Request(f'{endpoint}/git/ref/heads/{branch}', headers=headers))
+        head_sha = ref['object']['sha']
+        commit = _request(urllib.request.Request(f'{endpoint}/git/commits/{head_sha}', headers=headers))
+        base_tree = commit['tree']['sha']
+        tree = _request(urllib.request.Request(
+            f'{endpoint}/git/trees',
+            data=json.dumps({'base_tree': base_tree, 'tree': blob_entries}).encode(),
+            headers=headers,
+            method='POST',
+        ))
+        new_commit = _request(urllib.request.Request(
+            f'{endpoint}/git/commits',
+            data=json.dumps({
+                'message': f'archive replay batch ({len(items)} files)',
+                'tree': tree['sha'],
+                'parents': [head_sha],
+            }).encode(),
+            headers=headers,
+            method='POST',
+        ))
+        try:
+            _request(urllib.request.Request(
+                f'{endpoint}/git/refs/heads/{branch}',
+                data=json.dumps({'sha': new_commit['sha'], 'force': False}).encode(),
+                headers=headers,
+                method='PATCH',
+            ))
+            break
+        except EvidenceError as exc:
+            if attempt == 0 and str(exc) in ('github_http_409', 'github_http_422'):
+                continue
+            raise
+    for path, _ in items:
+        path.with_suffix(path.suffix + '.uploaded').touch()
+    return len(items)
+
+
+def enqueue_pending():
+    """Flush any scan-deferred bundles into the background upload queue."""
+    global _started
+    with _lock:
+        if _deferred and not _started:
+            threading.Thread(target=worker, daemon=True).start()
+            _started = True
+        while _deferred:
+            item = _deferred.pop(0)
+            if not item.with_suffix(item.suffix + '.uploaded').exists():
+                _tasks.put(item)
+
+
 def flush(timeout=20.0):
     """Wait briefly for queued private evidence uploads before process exit."""
-    if not os.environ.get('GIT_TOKEN', '').strip() or not _started:
+    if not os.environ.get('GIT_TOKEN', '').strip():
+        return 0
+    enqueue_pending()
+    if not _started:
         return 0
     deadline = time.monotonic() + max(0.0, float(timeout))
     while time.monotonic() < deadline:
@@ -130,21 +232,28 @@ def flush(timeout=20.0):
 
 def worker():
     while True:
-        path=_tasks.get()
+        first=_tasks.get()
+        batch=[first]
+        while len(batch) < 50:
+            try:
+                batch.append(_tasks.get_nowait())
+            except queue.Empty:
+                break
         while True:
             try:
-                upload(path); break
+                upload_batch(batch); break
             except Exception as exc:
                 code = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
                 delay = exc.retry_after if isinstance(exc, EvidenceError) else 300
                 logging.getLogger(__name__).error(
                     'Private replay upload failed [%s]; local evidence retained; retry in %ss', code, delay)
                 time.sleep(delay)
-        _tasks.task_done()
+        for _ in batch:
+            _tasks.task_done()
         time.sleep(1)  # Pace serialized writes; do not burst the GitHub Contents API.
 
 
-def archive_payload(payload):
+def archive_payload(payload, enqueue=True):
     global _started
     ROOT.mkdir(parents=True,exist_ok=True)
     raw=json.dumps(payload,default=str,sort_keys=True).encode()
@@ -153,7 +262,11 @@ def archive_payload(payload):
     with _lock:
         if not _started:
             threading.Thread(target=worker,daemon=True).start(); _started=True
-            for pending in ROOT.glob('*.json.gz'):
-                if not pending.with_suffix(pending.suffix+'.uploaded').exists(): _tasks.put(pending)
-        else: _tasks.put(path)
+            for pending in sorted(ROOT.glob('*.json.gz')):
+                if pending != path and not pending.with_suffix(pending.suffix+'.uploaded').exists():
+                    _tasks.put(pending)
+        if enqueue:
+            _tasks.put(path)
+        else:
+            _deferred.append(path)
     return hashlib.sha256(raw).hexdigest()

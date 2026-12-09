@@ -107,3 +107,42 @@ class DataSafetyTests(unittest.TestCase):
         b=self.broker()
         self.assertEqual(b.run_tick(pd.DataFrame({'Close':[float('inf')]}))['action'],'SKIP')
         b.get_account_info.assert_not_called()
+
+    def test_prior_session_partial_early_close_stub_keeps_recent_session_fresh(self):
+        half_day = pd.date_range('2026-11-27 09:30', periods=3, freq='1h', tz='America/New_York')
+        full_days = []
+        for d in ('2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04'):
+            full_days.append(pd.date_range(f'{d} 09:30', periods=7, freq='1h', tz='America/New_York'))
+        idx = half_day.append(full_days)
+        frame = pd.DataFrame({'Open':100., 'High':102., 'Low':99., 'Close':101., 'Volume':1000}, index=idx)
+        cal = [{'open':'2026-11-27T09:30:00-05:00','close':'2026-11-27T13:00:00-05:00'}] + [
+            {'open':f'{d}T09:30:00-05:00','close':f'{d}T16:00:00-05:00'}
+            for d in ('2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04')
+        ]
+        selected, status = completed_bars(frame, cal, '2026-12-04T16:05:00-05:00')
+        self.assertEqual(status, 'FRESH')
+        self.assertEqual(len(selected), len(idx))
+
+        # Dropping a bar from the active/recent session must still fail closed as STALE.
+        _, missing_recent = completed_bars(pd.concat([frame.iloc[:-2], frame.iloc[-1:]]), cal, '2026-12-04T16:05:00-05:00')
+        self.assertEqual(missing_recent, 'STALE')
+
+    def test_daily_trend_strips_forming_session_and_rejects_under_20_completed(self):
+        dates = pd.bdate_range('2026-11-10', periods=21)
+        frame = pd.DataFrame({'Close': list(range(100, 120)) + [50.0]}, index=dates)
+        expected = dates[-2].date().isoformat()
+        self.assertTrue(daily_trend(frame, expected_session=expected))
+        self.assertIsNone(daily_trend(frame.iloc[1:], expected_session=expected))
+
+    def test_get_historical_data_never_backfills_leading_nans(self):
+        from data.fetcher import get_historical_data
+        frame = pd.DataFrame(
+            {'Open':[float('nan'), 101., 102.], 'High':[float('nan'), 102., 103.],
+             'Low':[float('nan'), 100., 101.], 'Close':[float('nan'), 101., 102.], 'Volume':[0., 100., 100.]},
+            index=pd.date_range('2026-11-23', periods=3),
+        )
+        with patch('data.fetcher.yf.Ticker') as ticker:
+            ticker.return_value.history.return_value = frame.copy()
+            cleaned = get_historical_data('TEST', '2026-11-23', '2026-11-26', '1d')
+            self.assertEqual(len(cleaned), 2)
+            self.assertEqual(cleaned.index[0].date().isoformat(), '2026-11-24')

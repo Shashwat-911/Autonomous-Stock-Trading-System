@@ -112,9 +112,9 @@ def get_historical_data(
     # Clean data: drop rows where all values are NaN
     df = df.dropna(how="all")
 
-    # Forward fill then backward fill to handle intermittent missing values, drop remaining NaNs
+    # Forward fill intermittent gaps only (never bfill, which injects future bars).
     if not strict:
-        df = df.ffill().bfill().dropna()
+        df = df.ffill().dropna()
 
     if df.empty:
         logger.error(f"Historical data for ticker '{ticker}' is empty after cleaning missing values.")
@@ -168,7 +168,7 @@ def get_batch_historical_data(
     if len(tickers) == 1:
         t = tickers[0]
         if isinstance(raw_data, pd.DataFrame) and not raw_data.empty:
-            df = raw_data.dropna(how="all").ffill().bfill()
+            df = raw_data.dropna(how="all").ffill().dropna()
             if not df.empty:
                 results[t] = df
         return results
@@ -184,7 +184,7 @@ def get_batch_historical_data(
                 df_t = raw_data.copy()
 
             df_t = df_t.dropna(how="all")
-            df_t = df_t.ffill().bfill()
+            df_t = df_t.ffill().dropna()
             if not df_t.empty and "Close" in df_t.columns:
                 results[t] = df_t
         except Exception as ex:

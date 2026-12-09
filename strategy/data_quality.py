@@ -7,11 +7,21 @@ import math
 import pandas as pd
 
 
+def _ny_date(ts):
+    value = pd.Timestamp(ts)
+    return value.tz_convert('America/New_York').date() if value.tzinfo is not None else value.date()
+
+
 def daily_trend(frame, expected_session=None):
-    if frame is None or len(frame) < 20 or 'Close' not in frame:
+    if frame is None or 'Close' not in frame:
         return None
     try:
-        if expected_session is not None and pd.Timestamp(frame.index[-1]).date().isoformat()!=expected_session:
+        if expected_session is not None:
+            dates = [pd.Timestamp(t).date().isoformat() for t in frame.index]
+            frame = frame.loc[[d <= expected_session for d in dates]]
+            if frame.empty or pd.Timestamp(frame.index[-1]).date().isoformat() != expected_session:
+                return None
+        if len(frame) < 20:
             return None
         values = frame.Close.tail(20).astype(float)
         if not all(math.isfinite(v) and v > 0 for v in values):
@@ -63,5 +73,24 @@ def completed_bars(frame, calendar, now, interval='1h', grace_seconds=120):
     except (KeyError, TypeError, ValueError):
         return empty, 'INVALID'
     required = [t for t in expected if t >= frame.index[0]]
-    status = 'FRESH' if required and all(t in selected.index for t in required) else 'STALE'
+    if not required:
+        return selected, 'STALE'
+    latest_day = _ny_date(expected[-1])
+    # Yahoo 1h bars routinely omit shorter (<interval) closing stubs on prior half-days.
+    required = [
+        t for t in required
+        if _ny_date(t) == latest_day or (closes[t] - t) >= duration
+    ]
+    if not required:
+        return selected, 'STALE'
+    recent_set = set(required[-20:])
+    recent_ok = all(
+        t in selected.index for t in required
+        if _ny_date(t) == latest_day or t in recent_set
+    )
+    missing_older = sum(
+        1 for t in required[:-20]
+        if _ny_date(t) != latest_day and t not in selected.index
+    )
+    status = 'FRESH' if recent_ok and missing_older <= 2 else 'STALE'
     return selected, status

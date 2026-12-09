@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 import pandas as pd
 from analytics.decision_trace import record_tick, replay_tick
-from analytics.private_evidence import upload, upload_session_log, flush, EvidenceError
+from analytics.private_evidence import upload, upload_batch, upload_session_log, flush, EvidenceError
 from broker.alpaca import AlpacaPaperBroker
 from strategy.indicators import add_all_indicators
 from strategy.signals import SignalGenerator
@@ -63,3 +63,75 @@ class TraceTests(unittest.TestCase):
     def test_flush_without_token_returns_immediately(self):
         with patch.dict('os.environ',{'GIT_TOKEN':''}):
             self.assertEqual(flush(timeout=1.0), 0)
+
+    def test_upload_batch_commits_multiple_bundles_in_one_tree_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp)/'20261209T143000-a.json.gz'; p1.write_bytes(b'a')
+            p2 = Path(tmp)/'20261209T143001-b.json.gz'; p2.write_bytes(b'b')
+            responses = [
+                {'private': True, 'default_branch': 'main'},
+                {'sha': 'blob1'},
+                {'sha': 'blob2'},
+                {'object': {'sha': 'head1'}},
+                {'tree': {'sha': 'base1'}},
+                {'sha': 'tree1'},
+                {'sha': 'commit1'},
+                {},
+            ]
+            with patch.dict('os.environ', {'GIT_TOKEN': 'test'}), patch('analytics.private_evidence._request', side_effect=responses) as req:
+                count = upload_batch([p1, p2, p1])
+                self.assertEqual(count, 2)
+                self.assertEqual(req.call_count, 8)
+                self.assertTrue(p1.with_suffix('.gz.uploaded').exists())
+                self.assertTrue(p2.with_suffix('.gz.uploaded').exists())
+
+    def test_upload_batch_retries_on_ref_conflict_without_reuploading_blobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp)/'20261209T143000-a.json.gz'; p1.write_bytes(b'a')
+            p2 = Path(tmp)/'20261209T143001-b.json.gz'; p2.write_bytes(b'b')
+            responses = [
+                {'private': True, 'default_branch': 'main'},
+                {'sha': 'blob1'},
+                {'sha': 'blob2'},
+                {'object': {'sha': 'head1'}},
+                {'tree': {'sha': 'base1'}},
+                {'sha': 'tree1'},
+                {'sha': 'commit1'},
+                EvidenceError('github_http_422'),
+                {'object': {'sha': 'head2'}},
+                {'tree': {'sha': 'base2'}},
+                {'sha': 'tree2'},
+                {'sha': 'commit2'},
+                {},
+            ]
+            with patch.dict('os.environ', {'GIT_TOKEN': 'test'}), patch('analytics.private_evidence._request', side_effect=responses) as req:
+                count = upload_batch([p1, p2])
+                self.assertEqual(count, 2)
+                self.assertEqual(req.call_count, 13)
+                self.assertTrue(p1.with_suffix('.gz.uploaded').exists())
+                self.assertTrue(p2.with_suffix('.gz.uploaded').exists())
+
+    def test_meta_predictor_fails_closed_when_missing_or_nan(self):
+        from ml.predictor import MetaLabelPredictor
+        pred = MetaLabelPredictor(model_path='nonexistent_model_path.pkl')
+        self.assertEqual(pred.should_trade(pd.DataFrame({'Close': [100.0]})), (False, 0.0))
+        pred.model = Mock()
+        pred.features = ['rsi']
+        self.assertEqual(pred.should_trade(pd.DataFrame({'Close': [100.0]})), (False, 0.0))
+
+    def test_deferred_archive_batches_on_enqueue_pending(self):
+        import analytics.private_evidence as pe
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root, old_deferred = pe.ROOT, list(pe._deferred)
+            pe.ROOT = Path(tmp)
+            pe._deferred.clear()
+            with patch.object(pe, '_tasks', pe.queue.Queue()), patch.object(pe, '_started', True):
+                pe.archive_payload({'ticker': 'AAPL'}, enqueue=False)
+                pe.archive_payload({'ticker': 'MSFT'}, enqueue=False)
+                self.assertEqual(len(pe._deferred), 2)
+                self.assertEqual(pe._tasks.qsize(), 0)
+                pe.enqueue_pending()
+                self.assertEqual(len(pe._deferred), 0)
+                self.assertEqual(pe._tasks.qsize(), 2)
+            pe.ROOT = old_root
+            pe._deferred[:] = old_deferred

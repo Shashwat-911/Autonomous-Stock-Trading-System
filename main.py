@@ -508,10 +508,13 @@ def run_live():
         )
         return
     # Calendar is required for entry eligibility; exits remain independently managed.
+    from zoneinfo import ZoneInfo
+    _ny_tz = ZoneInfo("America/New_York")
     try:
         from alpaca.trading.requests import GetCalendarRequest
+        ny_today = datetime.now(_ny_tz).date()
         calendar_rows = first_broker.client.get_calendar(GetCalendarRequest(
-            start=date.today()-timedelta(days=lookback_intraday+10), end=date.today()))
+            start=ny_today - timedelta(days=lookback_intraday + 10), end=ny_today))
         calendar = [{'open': pd.Timestamp(str(r.date)+' '+str(r.open.time()), tz='America/New_York'),
                      'close': pd.Timestamp(str(r.date)+' '+str(r.close.time()), tz='America/New_York')}
                     for r in calendar_rows]
@@ -603,13 +606,14 @@ def run_live():
                     daily_trend_bullish = None
                     daily_df = None
                     try:
+                        ny_today = datetime.now(_ny_tz).date()
                         daily_df = get_historical_data(
                             ticker,
-                            (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d"),
-                            datetime.now().strftime("%Y-%m-%d"),
+                            (ny_today - timedelta(days=50)).strftime("%Y-%m-%d"),
+                            (ny_today + timedelta(days=1)).strftime("%Y-%m-%d"),
                             "1d", strict=True,
                         )
-                        daily_trend_bullish = daily_trend(daily_df,completed_session)
+                        daily_trend_bullish = daily_trend(daily_df, completed_session)
                     except Exception:
                         logger.warning('Daily evidence unavailable for %s', ticker)
                     entry_allowed = (allow_new_entries and bar_status == 'FRESH'
@@ -644,7 +648,7 @@ def run_live():
                              'config_sha256':__import__('hashlib').sha256(json.dumps(evidence['config'],sort_keys=True).encode()).hexdigest()}
                     try:
                         from analytics.private_evidence import archive_payload
-                        event['evidence_sha256'] = archive_payload(evidence)
+                        event['evidence_sha256'] = archive_payload(evidence, enqueue=False)
                     except Exception as exc:
                         event['evidence_error'] = type(exc).__name__
                     print('DECISION ' + json.dumps(event,sort_keys=True), flush=True)
@@ -682,6 +686,12 @@ def run_live():
                     logger.error('DECISION_ERROR ticker=%s error_type=%s', ticker, type(e).__name__)
                     print(f"  {ticker:<8} ERROR: {type(e).__name__}")
                     continue
+
+            try:
+                from analytics.private_evidence import enqueue_pending
+                enqueue_pending()
+            except Exception as exc:
+                logger.warning("Private replay batch enqueue failed (%s).", type(exc).__name__)
 
             # Portfolio summary
             try:

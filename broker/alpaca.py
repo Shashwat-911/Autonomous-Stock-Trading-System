@@ -759,10 +759,13 @@ class AlpacaPaperBroker:
             }
 
         if signal == "BUY" and confidence >= self.min_confidence and position is None:
-            if not allow_new_entries or daily_trend_bullish is None or market_regime_bullish is None:
+            if not allow_new_entries or d_trend_bullish is None or m_regime_bullish is None:
                 logger.info(
-                    f"New entry blocked for {self.ticker} — "
-                    f"<90 min to market close."
+                    "New entry blocked for %s (allow_new_entries=%s, daily_known=%s, regime_known=%s).",
+                    self.ticker,
+                    allow_new_entries,
+                    d_trend_bullish is not None,
+                    m_regime_bullish is not None,
                 )
                 return {
                     "action": "SKIP",
@@ -853,6 +856,7 @@ class AlpacaPaperBroker:
                         GetOrdersRequest(
                             status=QueryOrderStatus.OPEN,
                             symbols=[self.ticker],
+                            limit=500,
                         )
                     )
                     # If there are open bracket legs (stop or limit),
