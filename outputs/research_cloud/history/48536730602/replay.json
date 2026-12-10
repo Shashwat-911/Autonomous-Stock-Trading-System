@@ -1,0 +1,10 @@
+{
+  "outcomes": {
+    "LEGACY_SIGNAL_ONLY": 1,
+    "BLOCKED_CODE_MISMATCH": 1000,
+    "MATCH": 500
+  },
+  "total": 1501,
+  "scope": "recorded_decision_parity_only",
+  "promotion_eligible": false
+}
