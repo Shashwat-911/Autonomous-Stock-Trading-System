@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -150,7 +151,17 @@ class RiskManager:
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
 
-        # 1. Check daily loss limit
+        # 1. Check daily loss limit (fail closed on invalid equity or baseline)
+        if (
+            not math.isfinite(float(current_portfolio_value))
+            or current_portfolio_value <= 0
+            or not math.isfinite(float(self._day_start_balance))
+            or self._day_start_balance <= 0
+        ):
+            reason = "Invalid portfolio valuation or day-start balance -- failing closed"
+            logger.warning(reason)
+            return False, reason
+
         daily_loss_pct = (
             (self._day_start_balance - current_portfolio_value)
             / self._day_start_balance

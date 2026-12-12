@@ -24,7 +24,7 @@ class MetaLabelPredictor:
             logger.warning(
                 "Meta model not found at %s. "
                 "Run ml/train_model.py first. "
-                "All signals will pass through unfiltered.",
+                "Predictor will fail closed until a validated model is available.",
                 self.model_path
             )
             return

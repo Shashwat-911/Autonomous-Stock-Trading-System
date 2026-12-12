@@ -205,13 +205,15 @@ def enqueue_pending():
     """Flush any scan-deferred bundles into the background upload queue."""
     global _started
     with _lock:
-        if _deferred and not _started:
-            threading.Thread(target=worker, daemon=True).start()
-            _started = True
+        had_items = False
         while _deferred:
             item = _deferred.pop(0)
             if not item.with_suffix(item.suffix + '.uploaded').exists():
                 _tasks.put(item)
+                had_items = True
+        if had_items and not _started:
+            threading.Thread(target=worker, daemon=True).start()
+            _started = True
 
 
 def flush(timeout=20.0):
@@ -233,6 +235,8 @@ def flush(timeout=20.0):
 def worker():
     while True:
         first=_tasks.get()
+        # Let a single scan's remaining enqueued bundles settle before committing.
+        time.sleep(0.25)
         batch=[first]
         while len(batch) < 50:
             try:

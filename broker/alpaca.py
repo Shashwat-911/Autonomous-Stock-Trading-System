@@ -698,6 +698,8 @@ class AlpacaPaperBroker:
         market_open = self.is_market_open()
         submitted_buy = False
         order_val = 0.0
+        action = "HOLD"
+        tick_reason = None
 
         try:
             account = self.get_account_info()
@@ -708,8 +710,8 @@ class AlpacaPaperBroker:
         can_trade, block_reason = self.risk_manager.can_trade(portfolio_value)
         position = self.get_current_position()
 
-        # Update trailing stops for existing positions
-        self._update_trailing_stop(self.ticker, current_price)
+        if position is not None:
+            self._update_trailing_stop(self.ticker, current_price)
 
         if market_open and position is not None:
             entry_price = position["avg_entry_price"]
@@ -719,6 +721,7 @@ class AlpacaPaperBroker:
             if stop_triggered:
                 self.submit_sell("ALL", stop_reason)
                 return {
+                    "action": "SELL",
                     "signal": "SELL",
                     "reason": stop_reason,
                     "confidence": 1.0,
@@ -830,19 +833,31 @@ class AlpacaPaperBroker:
                     if submitted and (submitted.get("order_id") or submitted.get("id")):
                         self._last_buy_time[self.ticker] = datetime.now()
                         submitted_buy = True
+                        action = "BUY"
                         order_val = qty * current_price
+                        tick_reason = "; ".join(signal_dict.get("reasons", []))[:200]
+                    else:
+                        action = "ORDER_REJECTED"
+                        tick_reason = "Buy order rejected or unacknowledged"
+                else:
+                    tick_reason = "Calculated BUY quantity is 0"
+            elif position is not None:
+                tick_reason = f"Already holding {self.ticker}"
             elif not heat_ok:
                 logger.info("BUY blocked by portfolio heat: %s", heat_reason)
+                tick_reason = heat_reason
         elif signal == "BUY" and confidence < self.min_confidence:
             logger.info(
                 "BUY order withheld for %s: confidence (%.2f) below min_confidence threshold (%.2f)",
                 self.ticker, confidence, self.min_confidence
             )
+            tick_reason = f"Confidence ({confidence:.2f}) below min_confidence ({self.min_confidence:.2f})"
         elif signal == "BUY" and not can_trade:
             logger.info(
                 "BUY order withheld for %s: risk manager can_trade is False (%s)",
                 self.ticker, block_reason
             )
+            tick_reason = f"Risk blocked: {block_reason}"
 
         if signal == "SELL" and position is not None:
             # Check if shares are already committed to bracket orders
@@ -874,6 +889,7 @@ class AlpacaPaperBroker:
                             self.ticker,
                             len(bracket_legs),
                         )
+                        tick_reason = f"Active broker bracket exit orders ({len(bracket_legs)} legs)"
                     else:
                         # No bracket legs active — safe to manual sell
                         if self.ticker in self._last_buy_time:
@@ -884,44 +900,43 @@ class AlpacaPaperBroker:
                                 logger.info(
                                     f"Hold filter: only held {minutes_held:.0f}m, skipping SELL"
                                 )
+                                tick_reason = f"Hold filter active ({minutes_held:.0f}m < 60m)"
                             else:
                                 self.submit_sell(
                                     "ALL", "; ".join(signal_dict["reasons"])
                                 )
+                                action = "SELL"
+                                tick_reason = "; ".join(signal_dict.get("reasons", []))[:200]
                         else:
                             self.submit_sell(
                                 "ALL", "; ".join(signal_dict["reasons"])
                             )
+                            action = "SELL"
+                            tick_reason = "; ".join(signal_dict.get("reasons", []))[:200]
+                else:
+                    tick_reason = "SELL signal ignored -- flat position"
             except Exception as e:
                 logger.warning(
-                    "Bracket check failed: %s — proceeding with manual sell", e
+                    "Bracket check failed for %s (%s) -- skipping manual sell to avoid conflicting with active bracket legs",
+                    self.ticker,
+                    e,
                 )
-                if self.ticker in self._last_buy_time:
-                    minutes_held = (
-                        datetime.now() - self._last_buy_time[self.ticker]
-                    ).total_seconds() / 60
-                    if minutes_held < 60:  # minimum 60 minute hold
-                        logger.info(
-                            f"Hold filter: only held {minutes_held:.0f}m, skipping SELL"
-                        )
-                    else:
-                        self.submit_sell(
-                            "ALL", "; ".join(signal_dict["reasons"])
-                        )
-                else:
-                    self.submit_sell(
-                        "ALL", "; ".join(signal_dict["reasons"])
-                    )
+                tick_reason = "Bracket leg verification failed -- manual sell skipped"
         elif signal == "SELL" and position is None:
             logger.info(
                 "SELL signal for %s ignored -- flat position (0 shares held)",
                 self.ticker
             )
+            tick_reason = "SELL signal ignored -- flat position"
+        elif tick_reason is None and signal_dict.get("reasons"):
+            tick_reason = "; ".join(signal_dict.get("reasons", []))[:200]
 
         ret = {
+            "action": action,
             "signal": signal,
             "confidence": confidence,
             "reasons": signal_dict.get("reasons", []),
+            "reason": tick_reason,
             "price": current_price,
             "portfolio_value": portfolio_value,
             "position": position,

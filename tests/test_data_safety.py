@@ -146,3 +146,35 @@ class DataSafetyTests(unittest.TestCase):
             cleaned = get_historical_data('TEST', '2026-11-23', '2026-11-26', '1d')
             self.assertEqual(len(cleaned), 2)
             self.assertEqual(cleaned.index[0].date().isoformat(), '2026-11-24')
+
+    def test_sell_skips_when_open_bracket_verification_fails(self):
+        b = self.broker()
+        b.risk_manager.check_stop_loss.return_value = (False, 'OK')
+        b.get_current_position.return_value = {'shares': 2, 'avg_entry_price': 100.0}
+        b.signal_generator.generate_signal.return_value = {
+            'signal': 'SELL', 'confidence': 0.66, 'reasons': ['MACD bearish']
+        }
+        b.client.get_orders.side_effect = TimeoutError('transient')
+        b.submit_sell = Mock()
+        frame = pd.DataFrame({'Close': [100.0], 'ATR_14': [2.0]})
+        result = b.run_tick(frame)
+        b.submit_sell.assert_not_called()
+        self.assertEqual(result['action'], 'HOLD')
+        self.assertIn('verification failed', result['reason'].lower())
+
+    def test_hold_and_flat_sell_populate_explicit_action_and_reason(self):
+        b = self.broker()
+        frame = pd.DataFrame({'Close': [100.0], 'ATR_14': [2.0]})
+        b.signal_generator.generate_signal.return_value = {
+            'signal': 'SELL', 'confidence': 0.66, 'reasons': ['MACD bearish']
+        }
+        flat_sell = b.run_tick(frame)
+        self.assertEqual(flat_sell['action'], 'HOLD')
+        self.assertIn('flat position', flat_sell['reason'].lower())
+
+        b.signal_generator.generate_signal.return_value = {
+            'signal': 'HOLD', 'confidence': 0.0, 'reasons': ['BLOCKED: Market regime bearish (SPY < SMA-200)']
+        }
+        blocked_hold = b.run_tick(frame)
+        self.assertEqual(blocked_hold['action'], 'HOLD')
+        self.assertIn('Market regime bearish', blocked_hold['reason'])

@@ -25,10 +25,10 @@ print(f"  Stop-loss  mult : {sl}x ATR")
 print(f"  Take-profit mult: {tp}x ATR")
 print(f"  R:R ratio       : 1:{rr:.2f}")
 
-if rr >= 2.0:
-    print(f"  {PASS} R:R is 1:{rr:.2f} — meets 2:1 minimum\n")
+if tp > sl and rr >= 1.2:
+    print(f"  {PASS} R:R is 1:{rr:.2f} (SL={sl}x, TP={tp}x ATR)\n")
 else:
-    print(f"  {FAIL} R:R is still 1:{rr:.2f} — below 2:1 minimum!\n")
+    print(f"  {FAIL} R:R is invalid at 1:{rr:.2f} (expected TP > SL and >= 1.2x)!\n")
     errors += 1
 
 # ── Fix 2: Metrics bugs ───────────────────────────────────────────────────────

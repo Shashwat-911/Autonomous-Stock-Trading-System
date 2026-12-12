@@ -135,3 +135,32 @@ class TraceTests(unittest.TestCase):
                 self.assertEqual(pe._tasks.qsize(), 2)
             pe.ROOT = old_root
             pe._deferred[:] = old_deferred
+
+    def test_worker_coalesces_deferred_scan_into_single_batch(self):
+        import analytics.private_evidence as pe
+        seen_batches = []
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root, old_deferred = pe.ROOT, list(pe._deferred)
+            pe.ROOT = Path(tmp)
+            pe._deferred.clear()
+            fresh_q = pe.queue.Queue()
+            with patch.object(pe, '_tasks', fresh_q), patch.object(pe, '_started', True):
+                for tkr in ('AAPL', 'MSFT', 'NVDA'):
+                    pe.archive_payload({'ticker': tkr}, enqueue=False)
+                pe.enqueue_pending()
+                self.assertEqual(fresh_q.qsize(), 3)
+
+                def fake_upload_batch(batch):
+                    seen_batches.append([p.name for p in batch])
+                    for p in batch:
+                        p.with_suffix(p.suffix + '.uploaded').write_text('ok', encoding='utf-8')
+                    raise SystemExit('stop_worker')
+
+                with patch.object(pe, 'upload_batch', side_effect=fake_upload_batch), \
+                     patch.object(pe.time, 'sleep', return_value=None):
+                    with self.assertRaises(SystemExit):
+                        pe.worker()
+            pe.ROOT = old_root
+            pe._deferred[:] = old_deferred
+        self.assertEqual(len(seen_batches), 1)
+        self.assertEqual(len(seen_batches[0]), 3)

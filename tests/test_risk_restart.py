@@ -48,6 +48,14 @@ class RiskRestartTests(unittest.TestCase):
         self.assertFalse(restarted.can_trade(100_000)[0])
         self.assertTrue(restarted.get_status()['cooldown_active'])
 
+    def test_can_trade_fails_closed_on_invalid_or_nan_valuation(self):
+        manager = RiskManager(initial_balance=100_000)
+        manager.sync_day_start_balance(100_000)
+        self.assertFalse(manager.can_trade(float('nan'))[0])
+        self.assertFalse(manager.can_trade(0.0)[0])
+        manager._day_start_balance = 0.0
+        self.assertFalse(manager.can_trade(100_000)[0])
+
 
 if __name__ == "__main__":
     unittest.main()
