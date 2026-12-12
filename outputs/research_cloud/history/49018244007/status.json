@@ -1,0 +1,12 @@
+{
+  "observed_at": "2026-12-12T19:47:55.204013+00:00",
+  "git_sha": "78985857aece64f2d6a2cebf1bbee604612892c9",
+  "protocol_sha256": "3e6dc75f864421f6b10c8455056c753de30df38bb3133b896270ab9bacd82282",
+  "promotion_eligible": false,
+  "limitations": [
+    "Historical entry versions and unknown exit reasons cannot be reconstructed",
+    "Prospective holdout incomplete; no replacement is approved"
+  ],
+  "status": "FAILED",
+  "error_type": "RuntimeError"
+}
