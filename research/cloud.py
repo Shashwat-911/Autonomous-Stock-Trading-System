@@ -60,6 +60,32 @@ def run(output, weekly=False, private_store=None):
             except Exception as exc:
                 record(register,spec,{'status':'FAILED','error_type':type(exc).__name__})
                 raise
+
+            # Evaluate 8-ETF CoreBlend candidate (M2 Dual-Momentum + PAA Breadth) on frozen 2014-2025 history
+            from research.macro_controls import _download_macro_frames, run_macro_evaluation
+            macro_dir = (Path(private_store) if private_store else Path('outputs/private_reconciliation')) / 'frozen-macro-2014-2025'
+            macro_manifest = macro_dir / 'manifest.json'
+            if macro_manifest.exists():
+                macro_frames = {}
+                for sym in json.loads(macro_manifest.read_text())['universe']:
+                    mf = pd.read_csv(macro_dir / f'{sym}.csv', index_col=0)
+                    mf.index = pd.to_datetime(mf.index, utc=True)
+                    macro_frames[sym] = mf
+            else:
+                macro_dir.mkdir(parents=True, exist_ok=True)
+                macro_frames = _download_macro_frames(start='2014-01-01', end='2025-12-31')
+                for sym, mf in macro_frames.items():
+                    mf.to_csv(macro_dir / f'{sym}.csv')
+                macro_manifest.write_text(json.dumps({'universe': sorted(macro_frames), 'period': ['2014-01-01', '2025-12-31']}, indent=2))
+            macro_spec = {'kind': 'macro_core_blend_controls', 'trials': 100, 'period': ['2015-01-01', '2025-12-31'], 'cost_multipliers': [1, 2, 4]}
+            record(register, macro_spec, {'status': 'STARTED'})
+            try:
+                macro_eval = run_macro_evaluation(macro_frames, eval_start='2015-01-01', eval_end='2025-12-31', holdout_start='2026-12-15', trials=100)
+                (output / 'macro_comparison.json').write_text(json.dumps(macro_eval, indent=2))
+                record(register, macro_spec, {'status': 'COMPLETED', 'automatic_promotion': False})
+            except Exception as exc:
+                record(register, macro_spec, {'status': 'FAILED', 'error_type': type(exc).__name__})
+                raise
         (output/'status.json').write_text(json.dumps(status,indent=2))
     except Exception as exc:
         status.update(status='FAILED',error_type=type(exc).__name__)

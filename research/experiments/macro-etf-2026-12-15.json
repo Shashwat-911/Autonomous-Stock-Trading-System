@@ -1,0 +1,29 @@
+{
+  "experiment_id": "macro-etf-2026-12-15",
+  "status": "RESEARCH_SHADOW_ACTIVE_FROM_PROSPECTIVE_START",
+  "registered_at": "2026-12-14",
+  "development": ["2015-01-01", "2022-12-31"],
+  "validation": ["2023-01-01", "2025-12-31"],
+  "observed_diagnostic_period": ["2026-01-01", "2026-12-11"],
+  "prospective_holdout": ["2026-12-15", "2027-06-15"],
+  "holdout_policy": "Do not tune parameters on prospective holdout. Any edit requires a newly registered experiment.",
+  "universe": ["SPY", "QQQ", "IWM", "EFA", "GLD", "TLT", "IEF", "SHY"],
+  "costs": {"spread_bps": 2.0, "slippage_bps": 3.0, "fee_per_share": 0.005},
+  "candidate": {
+    "name": "CoreBlend_50_M2_50_PAA",
+    "m2_weight": 0.50,
+    "paa_weight": 0.50,
+    "m2_sma": 150,
+    "paa_sma": 126,
+    "paa_vol_cap": 0.14
+  },
+  "promotion_requires": [
+    "live_replay_parity",
+    "positive_net_validation",
+    "positive_net_stressed_costs",
+    "complete_prospective_holdout",
+    "acceptable_drawdown",
+    "independent_review"
+  ],
+  "cannot_promote_before": "2027-06-15"
+}
