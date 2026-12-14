@@ -15,6 +15,7 @@ from alpaca.trading.requests import (
     MarketOrderRequest,
     GetOrdersRequest,
     LimitOrderRequest,
+    ReplaceOrderRequest,
     TakeProfitRequest,
     StopLossRequest,
 )
@@ -97,6 +98,7 @@ class AlpacaPaperBroker:
 
         # Trailing stop tracking: ticker -> {order_id, entry_price, atr, activated}
         self._trailing_state: Dict[str, dict] = {}
+        self._atr_cache: Dict[str, float] = {}
         self._last_buy_time: Dict[str, datetime] = {}
         self._slippage_log: list = []
 
@@ -586,56 +588,131 @@ class AlpacaPaperBroker:
         return result
 
 
-    def _update_trailing_stop(self, ticker: str, current_price: float) -> None:
-        """
-        Check if a position has gained enough to activate a trailing stop.
-        If so, log the activation. Actual stop management is handled by
-        Alpaca's bracket order stop-loss leg.
+    def _update_trailing_stop(self, ticker: str, current_price: float, entry_price: Optional[float] = None) -> Optional[dict]:
+        """Raise the resting broker stop-loss order via replace_order_by_id when triggered.
 
-        Parameters
-        ----------
-        ticker : str
-            Ticker symbol to check.
-        current_price : float
-            Current market price.
+        Reconstructs stop state from Alpaca's resting bracket stop leg across
+        restarts so trailing protection is broker-enforced, never mental-only.
         """
+        import math
+        if not math.isfinite(current_price) or current_price <= 0:
+            return None
+        client = getattr(self, "client", None)
+        if client is None:
+            return None
+
+        try:
+            open_orders = client.get_orders(
+                GetOrdersRequest(
+                    status=QueryOrderStatus.OPEN,
+                    symbols=[ticker],
+                    limit=100,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Trailing check failed for %s (%s); broker stop unchanged.", ticker, type(exc).__name__)
+            return None
+
+        stop_leg = None
+        for order in open_orders or []:
+            side = str(getattr(order, "side", "")).lower()
+            otype = str(getattr(getattr(order, "order_type", None), "value", getattr(order, "order_type", ""))).lower()
+            stop_px = getattr(order, "stop_price", None)
+            if "sell" in side and otype in ("stop", "stop_limit") and stop_px is not None:
+                stop_leg = order
+                break
+
+        if stop_leg is None:
+            return None
+
+        existing_stop = float(stop_leg.stop_price)
         state = self._trailing_state.get(ticker)
-        if state is None:
-            return
-
-        entry = state["entry_price"]
-        atr = state["atr"]
-
-        if atr <= 0:
-            return
+        atr = state.get("atr", 0.0) if state else 0.0
+        cached_atr = getattr(self, "_atr_cache", {}).get(ticker, 0.0)
+        if cached_atr > 0:
+            atr = cached_atr
 
         import config as cfg
         bracket_cfg = getattr(cfg, "BRACKET", {})
-        activation_mult = bracket_cfg.get("trailing_activation_atr", 1.8)
-        trail_mult = bracket_cfg.get("trailing_stop_atr_mult", 1.2)
+        sl_mult = float(bracket_cfg.get("stop_loss_atr_mult", 2.0))
+        activation_mult = float(bracket_cfg.get("trailing_activation_atr", 1.0))
+        trail_mult = float(bracket_cfg.get("trailing_stop_atr_mult", 2.0))
+
+        entry = (
+            float(state["entry_price"]) if state and state.get("entry_price")
+            else (float(entry_price) if entry_price else 0.0)
+        )
+        if entry <= 0:
+            return None
+        if atr <= 0 and existing_stop < entry and sl_mult > 0:
+            atr = (entry - existing_stop) / sl_mult
+        if atr <= 0 or not math.isfinite(atr):
+            return None
+
+        if state is None:
+            self._trailing_state[ticker] = {
+                "order_id": str(stop_leg.id),
+                "entry_price": entry,
+                "atr": atr,
+                "stop_price": existing_stop,
+                "trailing_activated": existing_stop > entry,
+            }
+            state = self._trailing_state[ticker]
 
         unrealized_gain = current_price - entry
-        activation_threshold = activation_mult * atr
+        if unrealized_gain < activation_mult * atr and not state.get("trailing_activated", False):
+            return None
 
-        if unrealized_gain >= activation_threshold and not state["trailing_activated"]:
-            state["trailing_activated"] = True
-            new_stop = round(current_price - (trail_mult * atr), 2)
-            logger.info(
-                "TRAILING REFERENCE ONLY (not broker enforced) for %s: gain=$%.2f >= %.1f×ATR($%.2f). "
-                "New mental stop=$%.2f (was $%.2f)",
-                ticker, unrealized_gain, activation_mult, activation_threshold,
-                new_stop, state["stop_price"],
+        candidate_stop = round(current_price - (trail_mult * atr), 2)
+        min_step = max(0.05, round(current_price * 0.002, 2))
+        if candidate_stop <= existing_stop + min_step or candidate_stop >= current_price - 0.02:
+            return None
+
+        try:
+            replaced = client.replace_order_by_id(
+                stop_leg.id,
+                ReplaceOrderRequest(stop_price=candidate_stop),
             )
-            state["stop_price"] = new_stop
-        elif state["trailing_activated"]:
-            # Trail the stop up as price moves higher
-            trail_stop = round(current_price - (trail_mult * atr), 2)
-            if trail_stop > state["stop_price"]:
-                logger.info(
-                    "TRAILING REFERENCE UPDATED (not broker enforced) for %s: $%.2f -> $%.2f (price=$%.2f)",
-                    ticker, state["stop_price"], trail_stop, current_price,
+            state["trailing_activated"] = True
+            state["stop_price"] = candidate_stop
+            new_id = str(getattr(replaced, "id", stop_leg.id))
+            state["order_id"] = new_id
+            logger.info(
+                "BROKER TRAILING STOP REPLACED for %s: $%.2f -> $%.2f (price=$%.2f, order_id=%s)",
+                ticker, existing_stop, candidate_stop, current_price, new_id,
+            )
+            return {"order_id": new_id, "old_stop": existing_stop, "new_stop": candidate_stop}
+        except Exception as exc:
+            logger.warning(
+                "Broker stop replacement rejected for %s ($%.2f -> $%.2f): %s",
+                ticker, existing_stop, candidate_stop, exc,
+            )
+            return None
+
+    def get_latest_buy_fill(self, ticker: Optional[str] = None) -> Optional[dict]:
+        """Return latest filled BUY order timestamp/price from Alpaca order history."""
+        sym = ticker or self.ticker
+        try:
+            closed = self.client.get_orders(
+                GetOrdersRequest(
+                    status=QueryOrderStatus.CLOSED,
+                    symbols=[sym],
+                    limit=25,
                 )
-                state["stop_price"] = trail_stop
+            )
+            for order in closed or []:
+                side = str(getattr(getattr(order, "side", None), "value", getattr(order, "side", ""))).lower()
+                filled_at = getattr(order, "filled_at", None)
+                filled_qty = getattr(order, "filled_qty", None)
+                if side == "buy" and filled_at is not None and float(filled_qty or 0) > 0:
+                    return {
+                        "order_id": str(order.id),
+                        "filled_at": filled_at,
+                        "filled_avg_price": float(getattr(order, "filled_avg_price", 0) or 0),
+                    }
+        except Exception as exc:
+            logger.warning("Closed order lookup failed for %s (%s).", sym, type(exc).__name__)
+        return None
 
     def run_tick(
         self,
@@ -695,6 +772,10 @@ class AlpacaPaperBroker:
 
         raw_atr = df["ATR_14"].iloc[-1] if "ATR_14" in df.columns else 0.0
         atr_value = 0.0 if pd.isna(raw_atr) else float(raw_atr)
+        if atr_value > 0:
+            if not hasattr(self, "_atr_cache"):
+                self._atr_cache = {}
+            self._atr_cache[self.ticker] = atr_value
         market_open = self.is_market_open()
         submitted_buy = False
         order_val = 0.0
@@ -711,7 +792,10 @@ class AlpacaPaperBroker:
         position = self.get_current_position()
 
         if position is not None:
-            self._update_trailing_stop(self.ticker, current_price)
+            try:
+                self._update_trailing_stop(self.ticker, current_price, entry_price=position.get("avg_entry_price"))
+            except TypeError:
+                self._update_trailing_stop(self.ticker, current_price)
 
         if market_open and position is not None:
             entry_price = position["avg_entry_price"]

@@ -21,13 +21,37 @@ TRADING = {
         "JPM", "GS", "BAC", "V", "MA",
         "LLY", "UNH", "JNJ", "PG", "XOM"
     ],
-    "interval": "1h",                  # 1-hour candles for high-conviction trend trading
-    "interval_daily": "1d",            # daily bars for multi-timeframe alignment
+    "strategy_mode": "core_plus_swing",
+    "eod_liquidate": False,            # Multi-day swings & Macro ETFs hold overnight cleanly
+    "interval": "1h",                  # Legacy intraday fallback / indicator interval
+    "interval_daily": "1d",            # daily bars for Macro Core & Multi-Day Swing
     "initial_balance": 100000.0,
-    "min_confidence": 0.70,  # lowered 0.75→0.70: allow slightly more trades through
-    "lookback_days": 60,               # hourly lookback (yfinance max ~60d for 1h)
-    "lookback_days_intraday": 30,      # 5m lookback (yfinance max ~60d for 5m)
-    "scan_interval_minutes": 15,       # scan and trade every 15 minutes
+    "min_confidence": 0.70,
+    "lookback_days": 60,
+    "lookback_days_intraday": 30,
+    "scan_interval_minutes": 15,
+}
+
+MACRO_CORE = {
+    "enabled": True,
+    "allocation_pct": 0.70,
+    "etfs": ["SPY", "QQQ", "IWM", "EFA", "GLD", "TLT", "IEF", "SHY"],
+    "m2_weight": 0.50,
+    "paa_weight": 0.50,
+    "m2_sma": 150,
+    "paa_sma": 126,
+    "paa_vol_cap": 0.14,
+    "min_rebalance_dollars": 500.0,
+    "rebalance_drift_pct": 0.025,
+}
+
+SWING = {
+    "enabled": True,
+    "allocation_pct": 0.29,            # Leaves ~1% unallocated cash buffer with 70% Macro Core
+    "max_positions": 5,
+    "min_momentum_20d": 0.02,
+    "max_hold_trading_days": 15,
+    "require_bull_regime": True,
 }
 
 SIGNAL = {
@@ -43,10 +67,10 @@ SIGNAL = {
 RISK = {
     "max_daily_loss_pct": 0.05,
     "max_trade_loss_pct": 0.05,        # loosened 4%→5%: fewer premature stop-outs
-    "max_position_pct": 0.05,          # 5% per trade
-    "max_position_dollars": 3000.0,    # $3000 per trade
+    "max_position_pct": 0.06,          # 6% per swing trade (~29% sleeve / 5 slots)
+    "max_position_dollars": 6000.0,    # $6000 per swing trade
     "cooldown_minutes": 5,             # reduced 15→5 min: re-enter much faster after stop-loss
-    "max_portfolio_heat_pct": 0.60,    # max 60% of equity in long positions
+    "max_portfolio_heat_pct": 0.60,    # max 60% of equity in risk-asset swing exposure
     # ATR-based position sizing
     "atr_period": 14,
     "atr_multiplier_k": 2.0,          # denominator multiplier for ATR sizing
@@ -54,10 +78,10 @@ RISK = {
 }
 
 BRACKET = {
-    "stop_loss_atr_mult": 2.0,        # was 1.5 — wider stop, outside noise
-    "take_profit_atr_mult": 2.5,      # was 3.0 — closer TP, more realistic
-    "trailing_activation_atr": 2.0,   # was 1.8 — activate after real move
-    "trailing_stop_atr_mult": 1.0,    # was 1.2 — tighter trail once activated
+    "stop_loss_atr_mult": 2.0,        # 2× daily ATR initial stop
+    "take_profit_atr_mult": 2.5,      # 2.5× daily ATR profit target
+    "trailing_activation_atr": 1.0,   # begin ratcheting broker stop once +1×ATR in profit
+    "trailing_stop_atr_mult": 2.0,    # trail 2×ATR behind current price via replace_order_by_id
 }
 
 MARKET_REGIME = {

@@ -65,6 +65,13 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY || secrets.APCA_API_KEY_ID }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY || secrets.APCA_API_SECRET_KEY }}
         run: python -m research.shadow --protocol research/experiments/etf-2026-12-07.json --output outputs/research_shadow/etf-2026-12-07 --halt-on-gap
+      - name: Advance Macro ETF Core shadow
+        if: "!cancelled()"
+        working-directory: research-code
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY || secrets.APCA_API_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY || secrets.APCA_API_SECRET_KEY }}
+        run: python -m research.macro_shadow --protocol research/experiments/macro-etf-2026-12-15.json --output outputs/research_shadow/macro-etf-2026-12-15 --halt-on-gap
       - name: Preserve private research inputs even when evaluation fails
         if: always()
         working-directory: evidence-store

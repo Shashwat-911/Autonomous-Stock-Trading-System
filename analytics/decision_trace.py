@@ -16,6 +16,7 @@ BROKER_METHODS = ('get_account_info','get_current_position','get_all_positions',
 RISK_METHODS = ('can_trade','check_stop_loss','check_portfolio_heat',
     'get_position_size_atr','get_position_size')
 CODE_FILES = ('broker/alpaca.py','strategy/signals.py','strategy/data_quality.py',
+              'strategy/macro_core.py','strategy/swing_daily.py',
               'analytics/decision_trace.py','strategy/indicators.py','risk/manager.py')
 
 
@@ -67,8 +68,10 @@ def record_tick(broker, frame, context):
         for method in BROKER_METHODS: recorder.wrap(broker,method,'broker.'+method)
         for method in RISK_METHODS:
             if hasattr(broker.risk_manager,method): recorder.wrap(broker.risk_manager,method,'risk.'+method)
-        # SELL paths read open bracket legs directly; preserve those observations.
+        # SELL and trailing-stop paths read/replace open bracket legs directly.
         recorder.wrap(broker.client,'get_orders','client.get_orders')
+        if hasattr(broker.client,'replace_order_by_id'):
+            recorder.wrap(broker.client,'replace_order_by_id','client.replace_order_by_id')
         result=broker.run_tick(frame,**context)
         trace['result']=clean(result)
         return result,trace
@@ -94,6 +97,8 @@ def record_tick(broker, frame, context):
 
 
 def replay_tick(payload):
+    if payload.get('schema') == 3:
+        return replay_swing_decision(payload)
     import io
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -129,7 +134,10 @@ def replay_tick(payload):
     b.signal_generator=SignalGenerator(b.risk_manager,**payload['config']['SIGNAL'])
     for k,v in payload['generator'].items(): setattr(b.signal_generator,k,v)
     for method in BROKER_METHODS: setattr(b,method,dependency('broker.'+method))
-    b.client=SimpleNamespace(get_orders=dependency('client.get_orders'))
+    b.client=SimpleNamespace(
+        get_orders=dependency('client.get_orders'),
+        replace_order_by_id=dependency('client.replace_order_by_id'),
+    )
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):
@@ -145,3 +153,51 @@ def replay_tick(payload):
         return {'status':'MATCH' if match else 'MISMATCH','scope':'recorded_decision_path_not_counterfactual_execution'}
     except (AssertionError,RuntimeError,KeyError,ValueError) as exc:
         return {'status':'MISMATCH','error':type(exc).__name__}
+
+
+def record_swing_decision(symbol: str, daily_df, completed_session: str | None,
+                          market_regime_bullish: bool | None, decision: dict,
+                          min_momentum_20d: float = 0.02, atr_period: int = 14) -> dict:
+    """Create replayable schema=3 evidence bundle for Multi-Day Daily Swing decisions."""
+    import config
+    return {
+        'schema': 3,
+        'kind': 'swing_daily_v1',
+        'recorded_at': datetime.now(timezone.utc).isoformat(),
+        'revision': os.getenv('RENDER_GIT_COMMIT', os.getenv('GITHUB_SHA', 'unknown')),
+        'code_sha256': code_hashes(),
+        'symbol': symbol,
+        'completed_session': completed_session,
+        'market_regime_bullish': market_regime_bullish,
+        'min_momentum_20d': min_momentum_20d,
+        'atr_period': atr_period,
+        'daily_bars_csv': daily_df.to_csv() if daily_df is not None else None,
+        'config': {k: clean(getattr(config, k)) for k in ('SWING', 'RISK', 'TRADING', 'BRACKET', 'MARKET_REGIME', 'MACRO_CORE') if hasattr(config, k)},
+        'decision': clean(decision),
+    }
+
+
+def replay_swing_decision(payload: dict) -> dict:
+    """Deterministic parity check for schema=3 daily swing decision bundles."""
+    import io
+    import pandas as pd
+    from strategy.swing_daily import evaluate_daily_swing
+    if payload.get('code_sha256') != code_hashes():
+        return {'status': 'BLOCKED_CODE_MISMATCH'}
+    csv_text = payload.get('daily_bars_csv')
+    frame = pd.read_csv(io.StringIO(csv_text), index_col=0, float_precision='round_trip') if csv_text else None
+    if frame is not None and not frame.empty:
+        try:
+            parsed = pd.to_datetime(frame.index)
+            frame.index = parsed if isinstance(parsed, pd.DatetimeIndex) else pd.to_datetime(frame.index, utc=True)
+        except ValueError:
+            frame.index = pd.to_datetime(frame.index, utc=True)
+    recomputed = evaluate_daily_swing(
+        frame,
+        completed_session=payload.get('completed_session'),
+        market_regime_bullish=payload.get('market_regime_bullish'),
+        min_momentum_20d=float(payload.get('min_momentum_20d', 0.02)),
+        atr_period=int(payload.get('atr_period', 14)),
+    )
+    match = clean(recomputed) == clean(payload.get('decision'))
+    return {'status': 'MATCH' if match else 'MISMATCH', 'scope': 'swing_daily_decision_parity'}

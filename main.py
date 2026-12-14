@@ -420,6 +420,207 @@ def run_walkforward() -> None:
         print(f"  Results saved to: {csv_path}\n")
 
 
+def _minutes_since_open(calendar: list[dict], now_utc: datetime) -> float | None:
+    """Return elapsed minutes since today's New York regular session open, or None."""
+    from zoneinfo import ZoneInfo
+    today_ny = now_utc.astimezone(ZoneInfo("America/New_York")).date()
+    for row in calendar:
+        open_ts = row.get("open")
+        if open_ts is not None and open_ts.date() == today_ny:
+            open_utc = open_ts.tz_convert("UTC") if open_ts.tzinfo else open_ts.tz_localize("UTC")
+            return (now_utc - open_utc.to_pydatetime()).total_seconds() / 60.0
+    return None
+
+
+def _trading_days_between(calendar: list[dict], fill_time, current_ny_date: str) -> int | None:
+    """Count completed trading sessions strictly between entry fill date and current NY date."""
+    if not calendar or fill_time is None:
+        return None
+    from zoneinfo import ZoneInfo
+    ts = pd.Timestamp(fill_time)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    fill_date = ts.tz_convert(ZoneInfo("America/New_York")).date().isoformat()
+    return sum(
+        1 for row in calendar
+        if fill_date <= row["open"].date().isoformat() < current_ny_date
+    )
+
+
+def _pending_order_symbols(client) -> tuple[set[str] | None, str | None]:
+    """Return symbols with open orders, or (None, error) failing closed on API errors."""
+    try:
+        from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
+        orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
+        return {getattr(o, "symbol", "") for o in (orders or []) if getattr(o, "symbol", "")}, None
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+def _run_macro_core_cycle(
+    brokers: dict,
+    macro_cfg: dict,
+    calendar: list[dict],
+    completed_session: str | None,
+    equity: float,
+    total_long_exposure: float,
+    all_pos: dict,
+    pending_syms: set[str],
+    allow_macro_orders: bool,
+    rm: RiskManager,
+    macro_cache: dict,
+) -> float:
+    """Run completed-month Macro ETF Core rebalance (SELLs first, then BUYs).
+
+    Returns incremental dollar exposure added/removed by Macro Core orders.
+    """
+    import hashlib
+    import json
+    from zoneinfo import ZoneInfo
+    from datetime import timezone
+    from data.fetcher import get_historical_data, get_latest_price
+    from strategy.macro_core import (
+        MACRO_UNIVERSE,
+        compute_core_targets,
+        load_macro_state,
+        plan_rebalance_orders,
+        save_macro_state,
+        should_rebalance_macro,
+    )
+
+    if not macro_cfg.get("enabled", True) or equity <= 0:
+        return 0.0
+
+    etfs = list(macro_cfg.get("etfs", MACRO_UNIVERSE))
+    if macro_cache.get("session") != completed_session:
+        ny_today = datetime.now(ZoneInfo("America/New_York")).date()
+        frames = {}
+        for sym in etfs:
+            try:
+                frames[sym] = get_historical_data(
+                    sym,
+                    (ny_today - timedelta(days=460)).strftime("%Y-%m-%d"),
+                    (ny_today + timedelta(days=1)).strftime("%Y-%m-%d"),
+                    "1d",
+                    strict=True,
+                )
+            except Exception as exc:
+                logger.warning("Macro Core history unavailable for %s (%s).", sym, type(exc).__name__)
+        macro_cache["session"] = completed_session
+        macro_cache["frames"] = frames
+    else:
+        frames = macro_cache.get("frames", {})
+
+    targets = compute_core_targets(
+        frames,
+        completed_session=completed_session,
+        m2_weight=float(macro_cfg.get("m2_weight", 0.50)),
+        paa_weight=float(macro_cfg.get("paa_weight", 0.50)),
+        m2_sma=int(macro_cfg.get("m2_sma", 150)),
+        paa_sma=int(macro_cfg.get("paa_sma", 126)),
+        paa_vol_cap=macro_cfg.get("paa_vol_cap", 0.14),
+    )
+
+    macro_set = set(etfs)
+    macro_exposure = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in macro_set)
+    sleeve_budget = equity * float(macro_cfg.get("allocation_pct", 0.70))
+    signal_month = targets.get("signal_month")
+    target_weights = targets.get("target_weights", {})
+
+    if targets.get("status") != "READY":
+        logger.warning("Macro Core skipped (status=%s).", targets.get("status"))
+        return 0.0
+
+    latest_prices = {}
+    for sym in etfs:
+        pos = all_pos.get(sym)
+        if pos and pos.get("current_price", 0) > 0:
+            latest_prices[sym] = float(pos["current_price"])
+        elif sym in frames and not frames[sym].empty:
+            try:
+                latest_prices[sym] = float(get_latest_price(sym))
+            except Exception:
+                latest_prices[sym] = float(frames[sym]["Close"].iloc[-1])
+
+    orders = plan_rebalance_orders(
+        target_weights=target_weights,
+        sleeve_budget_dollars=sleeve_budget,
+        total_equity=equity,
+        positions=all_pos,
+        latest_prices=latest_prices,
+        pending_symbols=pending_syms,
+        min_rebalance_dollars=float(macro_cfg.get("min_rebalance_dollars", 500.0)),
+        drift_pct=float(macro_cfg.get("rebalance_drift_pct", 0.025)),
+        universe=etfs,
+    )
+    state = load_macro_state()
+    rebal_needed, rebal_reason = should_rebalance_macro(
+        signal_month, state, orders, equity, macro_exposure, sleeve_budget,
+    )
+
+    macro_event = {
+        "event": "macro_core_v1",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "completed_session": completed_session,
+        "signal_month": signal_month,
+        "target_weights": target_weights,
+        "macro_exposure": round(macro_exposure, 2),
+        "sleeve_budget": round(sleeve_budget, 2),
+        "planned_orders": [{"symbol": o["symbol"], "side": o["side"], "qty": o["qty"]} for o in orders],
+        "rebalance_needed": rebal_needed,
+        "reason": rebal_reason,
+        "config_sha256": hashlib.sha256(json.dumps(macro_cfg, sort_keys=True).encode()).hexdigest(),
+    }
+    print("MACRO_CORE " + json.dumps(macro_event, sort_keys=True), flush=True)
+
+    if not (rebal_needed and allow_macro_orders):
+        return 0.0
+
+    can_buy, block_reason = rm.can_trade(equity)
+    delta_exposure = 0.0
+    sells = [o for o in orders if o["side"] == "SELL"]
+    buys = [o for o in orders if o["side"] == "BUY"]
+    for o in sells:
+        sym = o["symbol"]
+        b = brokers[sym]
+        held_qty = int(all_pos.get(sym, {}).get("shares", 0))
+        qty_arg = "ALL" if o["qty"] >= held_qty else o["qty"]
+        receipt = b.submit_sell(qty_arg, o["reason"], ticker=sym)
+        if receipt and (receipt.get("order_id") or receipt.get("id")):
+            delta_exposure -= o["qty"] * o["price"]
+    if sells:
+        time.sleep(2.0)
+
+    buy_attempted = 0
+    buy_succeeded = 0
+    if can_buy:
+        avail_cap = max(0.0, equity * 0.99 - (total_long_exposure + delta_exposure))
+        for o in buys:
+            sym = o["symbol"]
+            px = o["price"]
+            qty = min(o["qty"], int(avail_cap // px)) if px > 0 else 0
+            if qty <= 0:
+                continue
+            buy_attempted += 1
+            receipt = brokers[sym].submit_buy(qty=qty, reason=o["reason"], current_price=px, ticker=sym)
+            if receipt and (receipt.get("order_id") or receipt.get("id")):
+                buy_succeeded += 1
+                avail_cap -= qty * px
+                delta_exposure += qty * px
+    else:
+        logger.warning("Macro Core BUYs blocked by risk manager: %s", block_reason)
+
+    # Lock month state once all planned SELL/BUY orders succeeded without pending blockers.
+    if len(buys) == 0 or (can_buy and buy_succeeded == len(buys) and not pending_syms):
+        save_macro_state({
+            "last_signal_month": signal_month,
+            "target_weights": target_weights,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+    return delta_exposure
+
+
 # ======================================================================
 # LIVE TRADING MODE (ALPACA)
 # ======================================================================
@@ -427,26 +628,22 @@ def run_walkforward() -> None:
 def run_live():
     _validate_credentials()
 
-    import sys
+    import hashlib
+    import json
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from alpaca.trading.requests import GetCalendarRequest
+    from broker.alpaca import AlpacaPaperBroker
+    from data.fetcher import get_historical_data, get_market_regime_data
+    from strategy.macro_core import MACRO_UNIVERSE
+    from strategy.swing_daily import check_swing_position_exit, evaluate_daily_swing
+
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(line_buffering=True)
 
-    import time
-    import subprocess
-    from datetime import datetime, timedelta
-    import config
-    from broker.alpaca import AlpacaPaperBroker
-    from data.fetcher import get_intraday_data, get_market_regime_data, get_historical_data
-    from strategy.data_quality import completed_bars, daily_trend
-    from strategy.indicators import add_all_indicators
-    from risk.manager import RiskManager
-    from strategy.signals import SignalGenerator
-    from analytics.metrics import PerformanceEngine
-    import pandas as pd
-
-    # Suppress per-indicator log spam during live scans
+    # Suppress per-indicator/fetcher log spam during live scans
     for noisy_logger in ["strategy.indicators", "data.fetcher"]:
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
@@ -456,50 +653,48 @@ def run_live():
         max_trade_loss_pct=config.RISK["max_trade_loss_pct"],
         max_position_pct=config.RISK["max_position_pct"],
         cooldown_minutes=config.RISK["cooldown_minutes"],
-        max_position_dollars=config.RISK.get("max_position_dollars", 2000.0),
+        max_position_dollars=config.RISK.get("max_position_dollars", 6000.0),
         max_portfolio_heat_pct=config.RISK.get("max_portfolio_heat_pct", 0.60),
         atr_period=config.RISK.get("atr_period", 14),
         atr_multiplier_k=config.RISK.get("atr_multiplier_k", 2.0),
         risk_pct_per_trade=config.RISK.get("risk_pct_per_trade", 0.01),
     )
-    sg = SignalGenerator(
-        rm,
-        **config.SIGNAL,
-    )
+    sg = SignalGenerator(rm, **config.SIGNAL)
 
-    tickers = config.TRADING["tickers"]
-    interval = config.TRADING.get("interval", "1h")
-    lookback_intraday = config.TRADING.get("lookback_days_intraday", 30)
-    brokers = {}
-    for ticker in tickers:
-        brokers[ticker] = AlpacaPaperBroker(
+    macro_cfg = getattr(config, "MACRO_CORE", {"enabled": True, "etfs": list(MACRO_UNIVERSE), "allocation_pct": 0.70})
+    swing_cfg = getattr(config, "SWING", {"enabled": True, "allocation_pct": 0.29, "max_positions": 5, "min_momentum_20d": 0.02, "max_hold_trading_days": 15, "require_bull_regime": True})
+    tickers = list(config.TRADING["tickers"])
+    macro_etfs = list(macro_cfg.get("etfs", MACRO_UNIVERSE))
+    all_symbols = list(dict.fromkeys(macro_etfs + tickers))
+
+    brokers = {
+        sym: AlpacaPaperBroker(
             api_key=config.ALPACA["api_key"],
             secret_key=config.ALPACA["secret_key"],
             base_url=config.ALPACA["base_url"],
-            ticker=ticker,
+            ticker=sym,
             risk_manager=rm,
             signal_generator=sg,
             min_confidence=config.TRADING["min_confidence"],
             feed=config.ALPACA["feed"],
         )
+        for sym in all_symbols
+    }
 
     scan_interval_mins = config.TRADING.get("scan_interval_minutes", 15)
     scan_interval_secs = scan_interval_mins * 60
+    eod_liquidate = bool(config.TRADING.get("eod_liquidate", False))
 
-    print("=" * 60)
-    print(f"  LIVE PAPER TRADING — {len(tickers)} tickers")
-    print(f"  {', '.join(tickers)}")
-    print(f"  Interval: {interval} | Confidence floor: {config.TRADING['min_confidence']}")
-    print(f"  ATR sizing: k={config.RISK.get('atr_multiplier_k', 2.0)}, "
-          f"risk/trade={config.RISK.get('risk_pct_per_trade', 0.01):.1%}")
-    print(f"  Portfolio heat cap: {config.RISK.get('max_portfolio_heat_pct', 0.60):.0%}")
-    print(f"  Bracket orders: SL={config.BRACKET.get('stop_loss_atr_mult', 1.5)}×ATR, "
-          f"TP={config.BRACKET.get('take_profit_atr_mult', 3.0)}×ATR")
-    print(f"  Checking every {scan_interval_mins} minutes")
-    print("  Press Ctrl+C to stop")
-    print("=" * 60)
+    print("=" * 64)
+    print(f"  LIVE PAPER TRADING — Core ({macro_cfg.get('allocation_pct', 0.70):.0%} Macro ETFs) + Swing ({swing_cfg.get('allocation_pct', 0.29):.0%} Equities)")
+    print(f"  Macro ETFs ({len(macro_etfs)}): {', '.join(macro_etfs)}")
+    print(f"  Swing Pool ({len(tickers)}): {', '.join(tickers)}")
+    print(f"  ATR sizing: k={config.RISK.get('atr_multiplier_k', 2.0)}, risk/trade={config.RISK.get('risk_pct_per_trade', 0.01):.1%}, max_pos=${config.RISK.get('max_position_dollars', 6000):.0f}")
+    print(f"  Brackets: SL={config.BRACKET.get('stop_loss_atr_mult', 2.0)}×ATR, TP={config.BRACKET.get('take_profit_atr_mult', 2.5)}×ATR | EOD liquidate={eod_liquidate}")
+    print(f"  Checking every {scan_interval_mins} minutes | Press Ctrl+C to stop")
+    print("=" * 64)
 
-    first_broker = brokers[tickers[0]]
+    first_broker = brokers[all_symbols[0]]
     start_clock = first_broker.get_clock()
     if not _has_sufficient_trading_time(min_hours=0.25, clock=start_clock):
         logger.warning(
@@ -507,62 +702,59 @@ def run_live():
             "Live session skipped; no orders submitted."
         )
         return
-    # Calendar is required for entry eligibility; exits remain independently managed.
-    from zoneinfo import ZoneInfo
+
     _ny_tz = ZoneInfo("America/New_York")
     try:
-        from alpaca.trading.requests import GetCalendarRequest
         ny_today = datetime.now(_ny_tz).date()
-        calendar_rows = first_broker.client.get_calendar(GetCalendarRequest(
-            start=ny_today - timedelta(days=lookback_intraday + 10), end=ny_today))
-        calendar = [{'open': pd.Timestamp(str(r.date)+' '+str(r.open.time()), tz='America/New_York'),
-                     'close': pd.Timestamp(str(r.date)+' '+str(r.close.time()), tz='America/New_York')}
-                    for r in calendar_rows]
+        calendar_rows = first_broker.client.get_calendar(
+            GetCalendarRequest(start=ny_today - timedelta(days=430), end=ny_today)
+        )
+        calendar = [
+            {
+                "open": pd.Timestamp(str(r.date) + " " + str(r.open.time()), tz="America/New_York"),
+                "close": pd.Timestamp(str(r.date) + " " + str(r.close.time()), tz="America/New_York"),
+            }
+            for r in calendar_rows
+        ]
     except Exception:
         calendar = []
-        logger.error('Exchange calendar unavailable: new entries blocked')
+        logger.error("Exchange calendar unavailable: new entries blocked")
+
     account = first_broker.get_account_info()
     print(f"  Equity:       ${account['equity']:,.2f}")
     print(f"  Buying power: ${account['buying_power']:,.2f}\n")
 
-    # Sync circuit breaker baseline to actual broker equity (not config hardcode)
     actual_equity = account.get("equity", config.TRADING["initial_balance"])
     rm.sync_day_start_balance(actual_equity)
     logger.info(f"Session started. Actual broker equity: ${actual_equity:,.2f}")
 
-    # Track session start timestamp for filtering trade history to this session
-    from datetime import timezone
     session_start_time = datetime.now(timezone.utc)
-
-    # Performance engine for session wrap-up
-    perf_engine = PerformanceEngine()
-
+    macro_cache: dict = {}
     _eod_triggered = False
-    pending_exposure_dollars = 0.0  # Tracks BUY orders submitted this scan iteration
 
     try:
         while True:
-            now = datetime.now().strftime("%H:%M:%S")
-            pending_exposure_dollars = 0.0  # Reset each scan
-
-            # Exit confirmation takes precedence over slow market-data requests.
+            now_utc = datetime.now(timezone.utc)
+            now_str = datetime.now().strftime("%H:%M:%S")
             close_clock = first_broker.get_clock()
             if close_clock and close_clock.is_open:
-                remaining = (close_clock.next_close-close_clock.timestamp).total_seconds()
-                if remaining <= 10*60:
-                    import json
-                    for symbol in tickers:
-                        result = brokers[symbol].eod_liquidate_all(reason="EOD_auto_close")
-                        print('EXIT_STATUS ' + json.dumps({'ticker':symbol,**result}),flush=True)
-                    time.sleep(20)
+                remaining_sec = (close_clock.next_close - close_clock.timestamp).total_seconds()
+                if remaining_sec <= 10 * 60:
+                    if eod_liquidate:
+                        for symbol in tickers:
+                            result = brokers[symbol].eod_liquidate_all(reason="EOD_auto_close")
+                            print("EXIT_STATUS " + json.dumps({"ticker": symbol, **result}), flush=True)
+                    else:
+                        logger.info("Late session (<10 min to close): retaining multi-day Macro Core & Swing positions.")
+                    time.sleep(min(20, max(5, int(remaining_sec))))
                     continue
             elif close_clock and not close_clock.is_open:
                 break
 
-            # --- Market regime check (SPY SMA-200) ---
+            # --- Market regime check (SPY > SMA-200) ---
             regime_cfg = getattr(config, "MARKET_REGIME", {})
-            completed_dates=[r["close"].date().isoformat() for r in calendar if r["close"]<=datetime.now(timezone.utc)]
-            completed_session=max(completed_dates) if completed_dates else None
+            completed_dates = [r["close"].date().isoformat() for r in calendar if r["close"] <= now_utc]
+            completed_session = max(completed_dates) if completed_dates else None
             regime = get_market_regime_data(
                 ticker=regime_cfg.get("ticker", "SPY"),
                 sma_period=regime_cfg.get("sma_period", 200),
@@ -570,122 +762,188 @@ def run_live():
             )
             regime_str = "UNKNOWN" if regime["is_bullish"] is None else "BULL" if regime["is_bullish"] else "BEAR"
 
-            print(f"\n[{now}] Scanning {len(tickers)} tickers... "
-                  f"| SPY regime: {regime_str} "
-                  f"(${regime['price']:.2f} vs SMA-200 ${regime['sma']:.2f})")
-            print(f"  {'Ticker':<8} {'Price':>8} {'Signal':<6} "
-                  f"{'Conf':>5} {'ATR':>8} {'Position':>12}")
-            print(f"  {'-'*55}")
+            account = first_broker.get_account_info()
+            equity = float(account.get("equity", 0.0))
+            all_pos = first_broker.get_all_positions()
+            pending_syms, pend_err = _pending_order_symbols(first_broker.client)
+            orders_safe = pending_syms is not None
+            if not orders_safe:
+                logger.warning("Open orders check unavailable (%s); new entries blocked.", pend_err)
+                pending_syms = set(all_symbols)
 
-            action_alerts = []
+            macro_set = set(macro_etfs)
+            swing_set = set(tickers) - macro_set
+            macro_exposure = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in macro_set)
+            swing_exposure = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in swing_set)
+            total_long_exposure = macro_exposure + swing_exposure
 
-            # Block new BUY entries if less than 90 minutes remain
-            entry_clock = first_broker.get_clock()
-            allow_new_entries = _should_allow_new_entries(
-                min_hours_for_entries=1.5,
-                clock=entry_clock,
+            mins_since_open = _minutes_since_open(calendar, now_utc)
+            mins_to_close = (
+                (close_clock.next_close - close_clock.timestamp).total_seconds() / 60.0
+                if close_clock and close_clock.is_open else 0.0
             )
-            if not allow_new_entries:
-                logger.info(
-                    "Late session (<90 min to close): blocking new BUY entries. "
-                    "Existing positions managed by brackets."
-                )
+            allow_macro_orders = orders_safe and mins_since_open is not None and mins_since_open >= 15.0 and mins_to_close >= 15.0
+            allow_swing_entries = (
+                orders_safe
+                and mins_since_open is not None
+                and mins_since_open >= 15.0
+                and _should_allow_new_entries(min_hours_for_entries=0.5, clock=close_clock)
+            )
+
+            print(f"\n[{now_str}] Scanning Macro Core + {len(tickers)} Swing stocks | SPY regime: {regime_str} (${regime['price']:.2f} vs SMA-200 ${regime['sma']:.2f})")
+
+            # --- Sleeve 1: Macro ETF Core (70%) ---
+            macro_delta = _run_macro_core_cycle(
+                brokers=brokers,
+                macro_cfg=macro_cfg,
+                calendar=calendar,
+                completed_session=completed_session,
+                equity=equity,
+                total_long_exposure=total_long_exposure,
+                all_pos=all_pos,
+                pending_syms=pending_syms,
+                allow_macro_orders=allow_macro_orders,
+                rm=rm,
+                macro_cache=macro_cache,
+            )
+            total_long_exposure += macro_delta
+            if macro_delta != 0:
+                all_pos = first_broker.get_all_positions()
+                macro_exposure = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in macro_set)
+                swing_exposure = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in swing_set)
+                total_long_exposure = macro_exposure + swing_exposure
+
+            # --- Sleeve 2: Multi-Day Equity Trend/ATR Swing (29%) ---
+            print(f"  {'Ticker':<8} {'Price':>8} {'Status':<10} {'Mom20':>7} {'ATR':>8} {'Position':>12}")
+            print(f"  {'-'*60}")
+            ny_today_str = now_utc.astimezone(_ny_tz).date().isoformat()
+            ny_today_dt = now_utc.astimezone(_ny_tz).date()
+            candidates = []
+            open_swing_syms = {s for s in swing_set if s in all_pos and all_pos[s]["shares"] > 0}
+            can_trade_swing, block_reason = rm.can_trade(equity)
+            swing_cfg_hash = hashlib.sha256(json.dumps({"SWING": swing_cfg, "RISK": config.RISK, "BRACKET": config.BRACKET}, sort_keys=True).encode()).hexdigest()
 
             for ticker in tickers:
                 try:
-                    # Fetch 5-minute intraday bars
-                    df = get_intraday_data(
-                        ticker, lookback_intraday, interval
+                    daily_df = get_historical_data(
+                        ticker,
+                        (ny_today_dt - timedelta(days=130)).strftime("%Y-%m-%d"),
+                        (ny_today_dt + timedelta(days=1)).strftime("%Y-%m-%d"),
+                        "1d",
+                        strict=True,
                     )
-                    raw_intraday_csv = df.to_csv()
-                    data_as_of = datetime.now(timezone.utc)
-                    df, bar_status = completed_bars(df, calendar, data_as_of, interval)
-                    df = add_all_indicators(df) if not df.empty else df
-
-                    # Multi-timeframe: check daily trend
-                    daily_trend_bullish = None
-                    daily_df = None
-                    try:
-                        ny_today = datetime.now(_ny_tz).date()
-                        daily_df = get_historical_data(
-                            ticker,
-                            (ny_today - timedelta(days=50)).strftime("%Y-%m-%d"),
-                            (ny_today + timedelta(days=1)).strftime("%Y-%m-%d"),
-                            "1d", strict=True,
-                        )
-                        daily_trend_bullish = daily_trend(daily_df, completed_session)
-                    except Exception:
-                        logger.warning('Daily evidence unavailable for %s', ticker)
-                    entry_allowed = (allow_new_entries and bar_status == 'FRESH'
-                                     and daily_trend_bullish is not None
-                                     and regime['is_bullish'] is not None)
-
-                    from analytics.decision_trace import record_tick
-                    tick, evidence = record_tick(brokers[ticker], df, dict(
+                    swing_res = evaluate_daily_swing(
+                        daily_df,
+                        completed_session=completed_session,
                         market_regime_bullish=regime["is_bullish"],
-                        daily_trend_bullish=daily_trend_bullish,
-                        pending_exposure=pending_exposure_dollars,
-                        allow_new_entries=entry_allowed,
-                    ))
-                    evidence['source_inputs']={'intraday_csv':raw_intraday_csv,
-                        'daily_csv':daily_df.to_csv() if daily_df is not None else None,
-                        'regime_csv':regime.get('bars_csv'),'provider':'yfinance',
-                        'data_as_of':data_as_of.isoformat(),'completed_daily_session':completed_session,
-                        'bar_status':bar_status,'interval':interval,
-                        'calendar':[{'open':r['open'].isoformat(),'close':r['close'].isoformat()} for r in calendar]}
-                    import json
-                    proposals=evidence.get('proposed_orders',[])
-                    action=tick.get('action','HOLD')
-                    if proposals and any(p['acknowledged'] for p in proposals):
-                        action='SELL' if proposals[-1]['method']=='broker.submit_sell' else 'BUY'
-                    elif proposals:
-                        action='ORDER_REJECTED'
-                    event = {'event':'decision_v2','ticker':ticker,'revision':evidence['revision'],
-                             'observed_at':evidence['recorded_at'],'bar_status':bar_status,
-                             'daily_status':'UNKNOWN' if daily_trend_bullish is None else 'AVAILABLE',
-                             'entry_allowed':entry_allowed,'signal':tick.get('signal'),
-                             'action':action,'reason':tick.get('reason'),'proposed_orders':proposals,
-                             'config_sha256':__import__('hashlib').sha256(json.dumps(evidence['config'],sort_keys=True).encode()).hexdigest()}
+                        min_momentum_20d=float(swing_cfg.get("min_momentum_20d", 0.02)),
+                        atr_period=int(config.RISK.get("atr_period", 14)),
+                    )
+                    pos = all_pos.get(ticker)
+                    if swing_res["atr"] > 0:
+                        brokers[ticker]._atr_cache[ticker] = swing_res["atr"]
+
+                    action = "HOLD"
+                    reason = swing_res["reason"]
+                    if pos is not None and pos.get("shares", 0) > 0:
+                        live_px = float(pos.get("current_price") or swing_res["price"] or 0.0)
+                        trail_res = brokers[ticker]._update_trailing_stop(
+                            ticker, live_px, entry_price=pos.get("avg_entry_price"),
+                        )
+                        fill_info = brokers[ticker].get_latest_buy_fill(ticker)
+                        days_held = _trading_days_between(
+                            calendar, fill_info["filled_at"] if fill_info else None, ny_today_str,
+                        )
+                        should_exit, exit_reason = check_swing_position_exit(
+                            regime["is_bullish"],
+                            days_held,
+                            max_hold_trading_days=int(swing_cfg.get("max_hold_trading_days", 15)),
+                            require_bull_regime=bool(swing_cfg.get("require_bull_regime", True)),
+                        )
+                        if should_exit and ticker not in pending_syms:
+                            exit_res = brokers[ticker].eod_liquidate_all(reason=exit_reason)
+                            action = "SELL"
+                            reason = exit_reason
+                            print("EXIT_STATUS " + json.dumps({"ticker": ticker, **exit_res}), flush=True)
+                        elif trail_res:
+                            reason = f"Trailing stop raised ${trail_res['old_stop']:.2f}->{trail_res['new_stop']:.2f}"
+                    elif swing_res["eligible"] and ticker not in pending_syms:
+                        candidates.append((swing_res["momentum_20d"], ticker, swing_res))
+
+                    from analytics.decision_trace import record_swing_decision
+                    from analytics.private_evidence import archive_payload
+                    ev_bundle = record_swing_decision(
+                        ticker, daily_df, completed_session, regime["is_bullish"], swing_res,
+                        min_momentum_20d=float(swing_cfg.get("min_momentum_20d", 0.02)),
+                        atr_period=int(config.RISK.get("atr_period", 14)),
+                    )
+                    decision_ev = {
+                        "event": "swing_daily_v1",
+                        "ticker": ticker,
+                        "revision": ev_bundle["revision"],
+                        "observed_at": ev_bundle["recorded_at"],
+                        "completed_session": completed_session,
+                        "status": swing_res["status"],
+                        "eligible": swing_res["eligible"],
+                        "action": action,
+                        "reason": reason,
+                        "config_sha256": swing_cfg_hash,
+                    }
                     try:
-                        from analytics.private_evidence import archive_payload
-                        event['evidence_sha256'] = archive_payload(evidence, enqueue=False)
+                        decision_ev["evidence_sha256"] = archive_payload(ev_bundle, enqueue=False)
                     except Exception as exc:
-                        event['evidence_error'] = type(exc).__name__
-                    print('DECISION ' + json.dumps(event,sort_keys=True), flush=True)
+                        decision_ev["evidence_error"] = type(exc).__name__
+                    print("DECISION " + json.dumps(decision_ev, sort_keys=True), flush=True)
 
-                    # Track pending exposure for subsequent tickers in this scan
-                    if tick.get("action") == "BUY":
-                        order_value = tick.get("order_value", 0.0)
-                        pending_exposure_dollars += order_value
-                        logger.info(
-                            f"Pending exposure updated: +${order_value:.0f} "
-                            f"(total pending: ${pending_exposure_dollars:.0f})"
-                        )
+                    pos_str = f"{pos['shares']:.0f}sh" if pos else "none"
+                    print(
+                        f"  {ticker:<8} ${swing_res['price']:>7.2f} "
+                        f"{('READY' if swing_res['eligible'] else swing_res['status']):<10} "
+                        f"{swing_res['momentum_20d']:>+6.1%} ${swing_res['atr']:>7.2f} {pos_str:>12}"
+                    )
+                except Exception as exc:
+                    logger.error("SWING_SCAN_ERROR ticker=%s error_type=%s", ticker, type(exc).__name__)
+                    print(f"  {ticker:<8} ERROR: {type(exc).__name__}")
 
-                    price = tick.get("price", 0)
-                    signal = tick.get("signal", "HOLD")
-                    confidence = tick.get("confidence", 0)
-                    position = tick.get("position")
-                    pos_str = (f"{position['shares']:.0f}sh"
-                                if position else "none")
+            # Rank and enter strongest qualified Multi-Day ATR swing setups up to sleeve cap
+            if swing_cfg.get("enabled", True) and allow_swing_entries and can_trade_swing and candidates:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                max_pos = int(swing_cfg.get("max_positions", 5))
+                swing_budget = equity * float(swing_cfg.get("allocation_pct", 0.29))
+                slot_budget = swing_budget / max(max_pos, 1)
+                sl_mult = float(config.BRACKET.get("stop_loss_atr_mult", 2.0))
+                tp_mult = float(config.BRACKET.get("take_profit_atr_mult", 2.5))
 
-                    # ATR value for display
-                    atr_val = float(df["ATR_14"].iloc[-1]) if "ATR_14" in df.columns else 0.0
-
-                    print(f"  {ticker:<8} ${price:>7.2f} "
-                          f"{signal:<6} {confidence:>5.2f} "
-                          f"${atr_val:>7.2f} "
-                          f"{pos_str:>12}")
-
-                    if signal in ("BUY", "SELL"):
-                        action_alerts.append(
-                            f"{ticker}:{signal}@${price:.2f}"
-                        )
-
-                except Exception as e:
-                    logger.error('DECISION_ERROR ticker=%s error_type=%s', ticker, type(e).__name__)
-                    print(f"  {ticker:<8} ERROR: {type(e).__name__}")
-                    continue
+                for _, sym, res in candidates:
+                    if len(open_swing_syms) >= max_pos:
+                        break
+                    rem_swing = max(0.0, swing_budget - swing_exposure)
+                    rem_total = max(0.0, equity * 0.99 - total_long_exposure)
+                    cap_dollars = min(slot_budget, rem_swing, rem_total)
+                    if cap_dollars < 500.0 or res["price"] <= 0 or res["atr"] <= 0:
+                        break
+                    atr_shares = rm.get_position_size_atr(equity, res["price"], res["atr"])
+                    qty = min(atr_shares, int(cap_dollars // res["price"]))
+                    if qty <= 0:
+                        continue
+                    receipt = brokers[sym].submit_bracket_buy(
+                        qty=qty,
+                        reason=res["reason"],
+                        current_price=res["price"],
+                        atr=res["atr"],
+                        stop_loss_mult=sl_mult,
+                        take_profit_mult=tp_mult,
+                        ticker=sym,
+                    )
+                    if receipt and (receipt.get("order_id") or receipt.get("id")):
+                        brokers[sym]._last_buy_time[sym] = datetime.now()
+                        open_swing_syms.add(sym)
+                        added_val = qty * res["price"]
+                        swing_exposure += added_val
+                        total_long_exposure += added_val
+                        print("SWING_ENTRY " + json.dumps({"ticker": sym, "qty": qty, **receipt}, sort_keys=True), flush=True)
+            elif candidates and not can_trade_swing:
+                logger.info("Swing entries blocked by risk manager: %s", block_reason)
 
             try:
                 from analytics.private_evidence import enqueue_pending
@@ -695,37 +953,32 @@ def run_live():
 
             # Portfolio summary
             try:
-                account = first_broker.get_account_info()
+                refreshed = first_broker.get_account_info()
                 all_pos = first_broker.get_all_positions()
-                long_exposure = sum(
-                    p["shares"] * p["current_price"] for p in all_pos.values()
+                long_exp = sum(p["shares"] * p["current_price"] for p in all_pos.values())
+                m_exp = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in macro_set)
+                s_exp = sum(p["shares"] * p["current_price"] for s, p in all_pos.items() if s in swing_set)
+                eq_val = max(float(refreshed["equity"]), 1.0)
+                print(
+                    f"\n  Equity: ${refreshed['equity']:,.2f} | "
+                    f"Macro Core: ${m_exp:,.0f} ({m_exp/eq_val:.1%}) | "
+                    f"Swing: ${s_exp:,.0f} ({s_exp/eq_val:.1%}) | "
+                    f"Total Exposure: ${long_exp:,.0f} ({long_exp/eq_val:.1%}) | "
+                    f"Cash: ${refreshed['cash']:,.2f}"
                 )
-                heat_pct = (long_exposure / account["equity"] * 100
-                            if account["equity"] > 0 else 0)
-                print(f"\n  Equity: ${account['equity']:,.2f} | "
-                      f"Long exposure: ${long_exposure:,.0f} ({heat_pct:.1f}%) | "
-                      f"Cash: ${account['cash']:,.2f}")
             except Exception:
                 pass
 
-            # EOD force-close: liquidate all positions 10 minutes before market close
-            try:
-                clock = first_broker.get_clock()
-                if _is_near_market_close(clock, minutes_before=10) and not _eod_triggered:
-                    _eod_triggered = True
-                    logger.warning("EOD LIQUIDATION TRIGGERED — market closes in <10 minutes")
-                    for ticker in tickers:
-                        eod_result = brokers[ticker].eod_liquidate_all(
-                            reason="EOD_auto_close"
-                        )
-                        if eod_result["position_closed"]:
-                            logger.warning(
-                                f"EOD closed {eod_result['qty_closed']}sh {ticker}"
-                            )
-            except Exception as e:
-                logger.error(f"EOD liquidation check failed: {e}")
+            if eod_liquidate:
+                try:
+                    clock = first_broker.get_clock()
+                    if _is_near_market_close(clock, minutes_before=10) and not _eod_triggered:
+                        _eod_triggered = True
+                        for ticker in tickers:
+                            brokers[ticker].eod_liquidate_all(reason="EOD_auto_close")
+                except Exception as e:
+                    logger.error(f"EOD liquidation check failed: {e}")
 
-            # Market close countdown
             mins_left = None
             try:
                 clock = first_broker.get_clock()
@@ -736,40 +989,12 @@ def run_live():
             except Exception:
                 pass
 
-            if mins_left is None:
-                try:
-                    import zoneinfo
-                    tz_et = zoneinfo.ZoneInfo("America/New_York")
-                    now_et = datetime.now(tz_et)
-                    close_et = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
-                    open_et = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
-                    if open_et <= now_et <= close_et and now_et.weekday() < 5:
-                        mins_left = max(0, int((close_et - now_et).total_seconds() / 60))
-                    else:
-                        mins_left = 0
-                except Exception:
-                    pass
-
             if mins_left is not None and mins_left > 0:
-                print(f"  Market closes in: {mins_left} mins")
-                print(f"  Next scan:        in {scan_interval_mins} minutes")
-                # Windows popup for any BUY/SELL (Windows desktop only)
-                if action_alerts and sys.platform.startswith("win"):
-                    try:
-                        alert_text = ' | '.join(action_alerts)
-                        cmd_str = f'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show("{alert_text}", "AutoTrader Alert")'
-                        subprocess.Popen(['powershell', '-command', cmd_str])
-                    except Exception:
-                        pass
-                time.sleep(min(scan_interval_secs, max(1, (mins_left - 9) * 60)))
+                print(f"  Market closes in: {mins_left} mins | Next scan: in {scan_interval_mins} minutes")
+                sleep_secs = min(scan_interval_secs, max(1, (mins_left - 9) * 60)) if eod_liquidate else min(scan_interval_secs, max(15, mins_left * 60))
+                time.sleep(sleep_secs)
             else:
-                next_open_str = ""
-                try:
-                    if clock and clock.next_open:
-                        next_open_str = f" (Next open: {clock.next_open.strftime('%Y-%m-%d %H:%M %Z')})"
-                except Exception:
-                    pass
-                print(f"  Market status:    CLOSED{next_open_str} — session completed.")
+                print("  Market status: CLOSED — session completed.")
                 break
 
     except KeyboardInterrupt:
@@ -777,24 +1002,21 @@ def run_live():
     finally:
         print("\n" + "=" * 60)
         print("  SESSION WRAP-UP")
-        live_eq = None
         try:
             account = first_broker.get_account_info()
-            live_eq = account.get("equity")
-            print(f"  Final equity: ${live_eq:,.2f}")
+            print(f"  Final equity: ${account.get('equity', 0.0):,.2f}")
         except Exception:
             pass
-
-        # Generate performance metrics
         try:
             from analytics.reporting import run_report
             from scripts.reconcile_paper_account import PaperReader
-            result, _ = run_report(reader=PaperReader(first_broker.api_key, first_broker.secret_key),
-                                   since=session_start_time.isoformat())
-            print("Fill-based measurement:", result['summary']['status'])
+            result, _ = run_report(
+                reader=PaperReader(first_broker.api_key, first_broker.secret_key),
+                since=session_start_time.isoformat(),
+            )
+            print("Fill-based measurement:", result["summary"]["status"])
         except Exception as e:
             print(f"  Performance metrics error: {e}")
-
         try:
             from analytics.private_evidence import flush
             remaining = flush(timeout=20.0)
@@ -802,7 +1024,6 @@ def run_live():
                 logger.warning("Private replay flush left %d pending bundle(s) on local disk.", remaining)
         except Exception as exc:
             logger.warning("Private replay flush skipped (%s).", type(exc).__name__)
-
         print("=" * 60)
 
 

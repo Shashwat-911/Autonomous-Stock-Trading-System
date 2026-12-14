@@ -14,7 +14,7 @@ def evaluate(folder):
     for path in Path(folder).rglob('*.json.gz'):
         try:
             payload=json.loads(gzip.decompress(path.read_bytes()))
-            result=replay_tick(payload) if payload.get('schema')==2 else {'status':'LEGACY_SIGNAL_ONLY'}
+            result=replay_tick(payload) if payload.get('schema') in (2,3) else {'status':'LEGACY_SIGNAL_ONLY'}
             counts[result['status']]+=1
         except Exception:
             counts['INVALID_BUNDLE']+=1
