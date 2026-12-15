@@ -1,0 +1,41 @@
+{
+  "experiment_id": "macro-etf-2026-12-15",
+  "last_session": "2026-12-15",
+  "kind": "SIMULATED_MACRO_CORE_SHADOW",
+  "metrics": {
+    "final_equity": 100000.0,
+    "net_pnl": 0.0,
+    "return_pct": 0.0,
+    "cagr_pct": 0.0,
+    "sharpe": 0.0,
+    "sortino": 0.0,
+    "max_drawdown_pct": 0.0,
+    "calmar": 0.0,
+    "annual_turnover": 0.0,
+    "calendar_year_return_pct": {
+      "2025": 0.0,
+      "2026": 0.0
+    },
+    "total_fees": 0.0,
+    "fill_count": 0,
+    "final_weights": {}
+  },
+  "equity": 100000.0,
+  "target_weights_next_open": {
+    "IEF": 0.25,
+    "SHY": 0.75
+  },
+  "fills": [],
+  "promotion": {
+    "checks": {
+      "live_replay_parity": "UNKNOWN",
+      "positive_net_validation": "UNKNOWN",
+      "positive_net_stressed_costs": "UNKNOWN",
+      "complete_prospective_holdout": "UNKNOWN",
+      "acceptable_drawdown": "UNKNOWN",
+      "independent_review": "UNKNOWN"
+    },
+    "eligible_for_review": false,
+    "automatic_deployment": false
+  }
+}
