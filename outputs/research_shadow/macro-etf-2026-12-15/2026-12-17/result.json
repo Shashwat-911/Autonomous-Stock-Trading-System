@@ -1,0 +1,76 @@
+{
+  "experiment_id": "macro-etf-2026-12-15",
+  "last_session": "2026-12-17",
+  "kind": "SIMULATED_MACRO_CORE_SHADOW",
+  "metrics": {
+    "final_equity": 99603.83,
+    "net_pnl": -396.17,
+    "return_pct": -0.4,
+    "cagr_pct": -0.36,
+    "sharpe": -1.2,
+    "sortino": -0.16,
+    "max_drawdown_pct": -0.4,
+    "calmar": -0.9,
+    "annual_turnover": 0.9,
+    "calendar_year_return_pct": {
+      "2025": 0.0,
+      "2026": -0.4
+    },
+    "total_fees": 5.97,
+    "fill_count": 4,
+    "final_weights": {
+      "IEF": 0.2496,
+      "SHY": 0.7504
+    }
+  },
+  "equity": 99603.83,
+  "target_weights_next_open": {
+    "SHY": 1.0
+  },
+  "fills": [
+    {
+      "time": "2026-12-16 21:00:00+00:00",
+      "symbol": "IEF",
+      "side": "buy",
+      "qty": 271.886904,
+      "price": 91.9868,
+      "fee": 1.3594
+    },
+    {
+      "time": "2026-12-16 21:00:00+00:00",
+      "symbol": "SHY",
+      "side": "buy",
+      "qty": 919.568877,
+      "price": 81.5426,
+      "fee": 4.5978
+    },
+    {
+      "time": "2026-12-17 21:00:00+00:00",
+      "symbol": "SHY",
+      "side": "sell",
+      "qty": 0.929115,
+      "price": 81.3774,
+      "fee": 0.0046
+    },
+    {
+      "time": "2026-12-17 21:00:00+00:00",
+      "symbol": "IEF",
+      "side": "buy",
+      "qty": 0.826714,
+      "price": 91.4466,
+      "fee": 0.0041
+    }
+  ],
+  "promotion": {
+    "checks": {
+      "live_replay_parity": "UNKNOWN",
+      "positive_net_validation": "UNKNOWN",
+      "positive_net_stressed_costs": "UNKNOWN",
+      "complete_prospective_holdout": "UNKNOWN",
+      "acceptable_drawdown": "UNKNOWN",
+      "independent_review": "UNKNOWN"
+    },
+    "eligible_for_review": false,
+    "automatic_deployment": false
+  }
+}
