@@ -1,0 +1,19 @@
+{
+  "observed_at": "2026-12-19T14:01:27.646144+00:00",
+  "git_sha": "92e690161df9d2505dfdb1334f360b2a3007653f",
+  "protocol_sha256": "3e6dc75f864421f6b10c8455056c753de30df38bb3133b896270ab9bacd82282",
+  "promotion_eligible": false,
+  "limitations": [
+    "Historical entry versions and unknown exit reasons cannot be reconstructed",
+    "Prospective holdout incomplete; no replacement is approved"
+  ],
+  "status": "FAILED",
+  "completed_episodes": 172,
+  "gross_pnl": "-1146.35",
+  "unknown_entry_versions": 172,
+  "exit_evidence": {
+    "unknown": 124,
+    "broker_stop": 48
+  },
+  "error_type": "ValueError"
+}
