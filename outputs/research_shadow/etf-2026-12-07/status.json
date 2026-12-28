@@ -1,8 +1,8 @@
 {
-  "last_session": "2026-12-24",
+  "last_session": "2026-12-28",
   "kind": "SIMULATED_PRICE_ONLY_SHADOW",
   "dividends": "not included",
-  "equity": 100000.59801398925,
+  "equity": 99998.42797004394,
   "promotion": {
     "checks": {
       "live_replay_parity": "UNKNOWN",
