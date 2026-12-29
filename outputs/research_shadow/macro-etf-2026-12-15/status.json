@@ -1,29 +1,29 @@
 {
   "experiment_id": "macro-etf-2026-12-15",
-  "last_session": "2026-12-28",
+  "last_session": "2026-12-29",
   "kind": "SIMULATED_MACRO_CORE_SHADOW",
   "metrics": {
-    "final_equity": 99260.48,
-    "net_pnl": -739.52,
-    "return_pct": -0.74,
-    "cagr_pct": -0.65,
-    "sharpe": -1.56,
-    "sortino": -0.33,
-    "max_drawdown_pct": -0.8,
-    "calmar": -0.81,
+    "final_equity": 99193.83,
+    "net_pnl": -806.17,
+    "return_pct": -0.81,
+    "cagr_pct": -0.71,
+    "sharpe": -1.68,
+    "sortino": -0.37,
+    "max_drawdown_pct": -0.81,
+    "calmar": -0.88,
     "annual_turnover": 0.88,
     "calendar_year_return_pct": {
       "2025": 0.0,
-      "2026": -0.74
+      "2026": -0.81
     },
     "total_fees": 5.98,
-    "fill_count": 16,
+    "fill_count": 18,
     "final_weights": {
-      "IEF": 0.2499,
-      "SHY": 0.7501
+      "IEF": 0.25,
+      "SHY": 0.75
     }
   },
-  "equity": 99260.48,
+  "equity": 99193.83,
   "target_weights_next_open": {
     "SHY": 1.0
   },
